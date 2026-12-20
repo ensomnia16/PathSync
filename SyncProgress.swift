@@ -8,6 +8,11 @@ struct SyncPairProgress: Codable, Equatable, Identifiable {
     let id: UUID
     var stage: Stage = .waiting
     var state: State = .active
+    var retryAttempt: Int?
+    var copyBytes: Int64?
+    var copyTotal: Int64?
+    var copyRate: Int64?
+    var copyDirection: String?
     var processed = 0
     var total: Int?
     var pendingDownloads: Int? = nil
@@ -28,11 +33,21 @@ struct SyncPairProgress: Codable, Equatable, Identifiable {
     @discardableResult
     mutating func consume(_ fields: [Substring]) -> Bool {
         guard fields.first == "PROGRESS", fields.count >= 3 else { return false }
+        if fields[1] != "COPY" {
+            copyBytes = nil; copyTotal = nil; copyRate = nil; copyDirection = nil
+        }
         switch fields[1] {
+        case "COPY":
+            guard fields.count == 6, ["upload", "download"].contains(fields[2]),
+                  let done = Int64(fields[3]), let size = Int64(fields[4]), let speed = Int64(fields[5]),
+                  size > 0, done >= 0, done <= size, speed >= 0 else { return false }
+            copyDirection = String(fields[2]); copyBytes = done; copyTotal = size; copyRate = speed
         case "SCAN", "SCAN_DONE":
             guard fields.count == 5, let folders = Int(fields[3]), let files = Int(fields[4]), folders >= 0, files >= 0 else { return false }
             stage = .scanning; scanSide = String(fields[2]); scannedFolders = folders; scannedFiles = files
-        case "GRAPH": stage = .cloudIndex
+        case "GRAPH":
+            stage = .cloudIndex
+            retryAttempt = fields.count > 3 && fields[2] == "RETRY" ? Int(fields[3]) : nil
         case "PROCESS":
             guard fields.count == 4, let done = Int(fields[2]), let count = Int(fields[3]), done >= 0, count >= 0, done <= count else { return false }
             stage = .files; processed = done; total = count; currentFile = nil; waitSeconds = nil
@@ -61,10 +76,17 @@ struct SyncPairProgress: Codable, Equatable, Identifiable {
         case .stopped: return en ? "Stopped" : "已停止"
         case .active: break
         }
+        if let copyBytes, let copyTotal, let copyRate {
+            let label = copyDirection == "upload" ? (en ? "To OneDrive folder" : "写入 OneDrive 目录") : (en ? "To Mac" : "写入本机")
+            func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+            return "\(label) · \(size(copyBytes)) / \(size(copyTotal)) · \(size(copyRate))/s"
+        }
         if let waitSeconds { return en ? "Waiting for OneDrive (\(waitSeconds)s)" : "等待 OneDrive 响应（\(waitSeconds) 秒）" }
         switch stage {
         case .waiting: return en ? "Preparing…" : "正在准备…"
-        case .cloudIndex: return en ? "Checking cloud index…" : "正在查询云端增量索引…"
+        case .cloudIndex:
+            if let retryAttempt { return en ? "Retrying OneDrive (\(retryAttempt))…" : "正在重试 OneDrive（第 \(retryAttempt) 次）…" }
+            return en ? "Checking cloud index…" : "正在查询云端增量索引…"
         case .scanning:
             let side = en ? (scanSide == "cloud" ? "OneDrive" : "local") : (scanSide == "cloud" ? "OneDrive" : "本地")
             return en ? "Scanning \(side): \(scannedFiles) files" : "扫描\(side)目录：已发现 \(scannedFiles) 个文件"

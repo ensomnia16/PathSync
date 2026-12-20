@@ -11,9 +11,10 @@ private final class SyncDetailState: ObservableObject {
 /// Activity and file issues shown inside the main overview.
 struct SyncDetailsView: View {
     @ObservedObject var model: SyncModel
+    var issuesOnly = false
     @StateObject private var state = SyncDetailState()
     private var english: Bool { usesEnglish(model.config.language) }
-    private var pairs: [SyncPair] { model.savedConfig.pairs.filter(\.enabled) }
+    private var pairs: [SyncPair] { issuesOnly ? model.affectedPairs : model.savedConfig.pairs.filter(\.enabled) }
     private var selected: SyncPair? { pairs.first { $0.id == state.selection } ?? pairs.first }
     private var canChangePolicy: Bool { !model.isSyncActive && !model.hasUnsavedChanges }
 
@@ -54,6 +55,7 @@ struct SyncDetailsView: View {
                 Text(model.pairStatus(pair).text)
                     .font(.callout).foregroundStyle(model.pairStatus(pair).color)
                 Spacer()
+                Button(model.t("preview")) { model.previewNow(pairID: pair.id) }.disabled(!model.canRun(pair))
                 Button(model.t("syncShort")) { model.syncNow(pairID: pair.id) }
                     .disabled(!model.canRun(pair))
             }

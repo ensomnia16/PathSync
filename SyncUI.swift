@@ -2,6 +2,19 @@ import AppKit
 import SwiftUI
 
 private let translations: [String: (zh: String, en: String)] = [
+    "tasks": ("传输任务", "Transfers"),
+    "issues": ("待处理事项", "Needs attention"),
+    "backups": ("备份与恢复", "Backups & recovery"),
+    "storage": ("存储空间", "Storage"),
+    "rules": ("排除规则", "Exclusions"),
+    "manage": ("管理", "Manage"),
+    "policy": ("同步策略", "Sync policy"),
+    "diagnostics": ("高级与诊断", "Diagnostics"),
+    "updatesAbout": ("关于与更新", "About & updates"),
+    "changesTab": ("文件变更", "Changes"),
+    "cloudTab": ("仅云端", "Cloud only"),
+    "pairRules": ("同步规则", "Rules"),
+    "bulkReview": ("确认批量删除", "Confirm bulk deletion"),
     "previewAppName": ("路径同步 · 试跑版", "PathSync Preview"),
     "previewDemoFolder": ("示例文件夹", "Sample folders"),
     "previewDemoHint": ("试跑版带有一组本机示例文件夹，可直接预览和同步。", "Try previewing and syncing the sample folders on this Mac."),

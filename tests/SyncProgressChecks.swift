@@ -9,6 +9,10 @@ struct SyncProgressChecks {
         let first = UUID(), second = UUID()
         var item = SyncPairProgress(id: first)
         func event(_ line: String) -> [Substring] { line.split(separator: "\t") }
+        assert(item.consume(event("PROGRESS\tCOPY\tdownload\t50\t100\t10")))
+        assert(item.copyRate == 10 && item.copyTotal == 100)
+        assert(item.consume(event("PROGRESS\tGRAPH\tRETRY\t2")))
+        assert(item.retryAttempt == 2 && item.copyRate == nil)
         assert(item.consume(event("PROGRESS\tSCAN\tlocal\t12\t500")))
         assert(item.fraction == nil, "scanning has no known total")
         assert(item.consume(event("PROGRESS\tGRAPH\tPAGE\t2\t100")))

@@ -91,8 +91,8 @@ private struct HistoryDisclosure<Content: View, Label: View>: View {
     let language: String
     @ViewBuilder let content: (Int) -> Content
     @ViewBuilder let label: () -> Label
-    @State private var expanded = false
-    @State private var eventLimit = 50
+    @UIState private var expanded = false
+    @UIState private var eventLimit = 50
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
@@ -118,7 +118,7 @@ private struct HistoryLoadedView<Value, Content: View>: View {
     let key: String
     let load: () -> Value
     @ViewBuilder let content: (Value) -> Content
-    @State private var value: Value?
+    @UIState private var value: Value?
 
     var body: some View {
         Group {
@@ -155,6 +155,7 @@ struct HistoryPage: View {
     let refresh: () -> Void
     let restore: (SyncPair, String) -> Void
     let canRestore: Bool
+    var backupsOnly = false
 
     @StateObject private var filters = HistoryFilters()
 
@@ -387,6 +388,8 @@ struct HistoryPage: View {
     private func eventText(_ event: SyncHistoryEvent) -> String {
         switch event.kind {
         case "WAITING_DOWNLOAD": return usesEnglish(language) ? "Waiting for OneDrive" : "等待 OneDrive 下载"
+        case "UPLOAD": return t("historyUploaded")
+        case "DOWNLOAD": return t("historyDownloaded")
         case "SKIPPED": return t("historySkipped")
         case "KEPT_BOTH": return t("historyKeptBoth")
         case "WOULD_KEEP_BOTH": return t("historyWouldKeepBoth")
@@ -405,7 +408,8 @@ struct HistoryPage: View {
     }
 
     private func recordRow(_ record: SyncHistoryRecord) -> some View {
-        HistoryDisclosure(eventCount: record.events.count, language: language) { limit in
+        let visibleEvents = backupsOnly ? record.events.filter { $0.kind == "BACKUP" } : record.events
+        return HistoryDisclosure(eventCount: visibleEvents.count, language: language) { limit in
             VStack(alignment: .leading, spacing: 10) {
                 LabeledContent(t("historyDirection"), value: directionText(record.direction))
                 LabeledContent(t("historyResult"), value: summary(record))
@@ -419,9 +423,9 @@ struct HistoryPage: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
-                if !record.events.isEmpty {
+                if !visibleEvents.isEmpty {
                     Divider()
-                    ForEach(record.events.prefix(limit)) { event in
+                    ForEach(visibleEvents.prefix(limit)) { event in
                         VStack(alignment: .leading, spacing: 3) {
                             Text("\(eventText(event)) · \(event.path)")
                                 .font(.callout)
@@ -487,7 +491,7 @@ struct HistoryPage: View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(t("historyTitle")).font(.title2.bold())
+                    Text(t(backupsOnly ? "backups" : "historyTitle")).font(.title2.bold())
                     Text(String(format: t("historyCount"), records.count, filteredRecords.count))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)

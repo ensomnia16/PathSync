@@ -4,6 +4,14 @@ Symbolic links are excluded from file sync. When a previously synced file or dir
 
 A small macOS app for syncing local working folders with mounted cloud folders on a schedule. It is useful when local builds, such as LaTeX, create many short-lived files.
 
+## PathSync 3.0
+
+Press Command-1 through Command-8 to open Overview, Transfers, Needs attention, History, Backups & recovery, Storage, Exclusions and Settings. Each folder also has its own changes, rules, residency and history views.
+
+If a pair would propagate 50 or more regular file deletions, review the preview and confirm the batch in the app. Changes to the deletion set invalidate that approval. Unrelated transfers can still proceed. Manual directory conflicts retain their own confirmation.
+
+Reported speeds measure copying to or from the mounted folder. Local copies of downloads of at least 64 MiB can resume after a stop once the existing prefix is verified. OneDrive manages online hydration.
+
 ## Features
 
 - Manage multiple folder pairs. Each pair has its own sync direction: two-way merge, local to cloud, or cloud to local.

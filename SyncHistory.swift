@@ -100,7 +100,7 @@ struct SyncHistoryRecord: Identifiable {
                     backupID: last.backupID, side: last.side, reason: last.reason)
             }
             guard columns.count >= 2,
-                  ["WAITING_DOWNLOAD", "FAILED", "SKIPPED", "CONFLICT", "KEPT_BOTH", "WOULD_KEEP_BOTH", "NEEDS_REVIEW",
+                  ["UPLOAD", "DOWNLOAD", "WAITING_DOWNLOAD", "FAILED", "SKIPPED", "CONFLICT", "KEPT_BOTH", "WOULD_KEEP_BOTH", "NEEDS_REVIEW",
                    "BACKUP", "DELETED", "PENDING_DELETE", "WOULD_DELETE", "NEWEST", "WOULD_KEEP_NEWEST",
                    "RESTORED", "RESOLVED", "REVIEW_NEWEST", "ACKNOWLEDGED"].contains(columns[0]) else { continue }
             let copy = columns.first(where: { $0.hasPrefix("copy=") }).map { String($0.dropFirst(5)) }

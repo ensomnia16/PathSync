@@ -98,7 +98,7 @@ class GraphClient:
                         self.retries += 1
                         self.progress('RETRY', str(self.retries))
                         try:
-                            delay = min(30, max(1, float(response.getheader('Retry-After', '2'))))
+                            delay = min(30, max(1, float(response.getheader('Retry-After', str(2 ** (attempt + 1))))))
                         except ValueError:
                             delay = 2
                         time.sleep(delay)
@@ -118,7 +118,7 @@ class GraphClient:
                     raise IndexError('OneDrive 元数据服务暂时不可用；已保留旧索引，本次不会把缓存当作最新结果') from None
                 self.retries += 1
                 self.progress('RETRY', str(self.retries))
-                time.sleep(1)
+                time.sleep(2 ** attempt)
         raise IndexError('OneDrive 元数据请求未完成')
 
 

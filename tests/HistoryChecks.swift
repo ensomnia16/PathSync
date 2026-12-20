@@ -3,6 +3,13 @@ import Foundation
 @main
 struct HistoryChecks {
     static func main() throws {
+        let transfer = parseSyncHistory("""
+        2026-09-23T10:04:44Z 开始 [科研] 双向合并：/local → /cloud
+        2026-09-23T10:04:45Z 结束 [科研]，退出码 0：UPLOAD\tpaper.tex
+        DOWNLOAD\tdata.bin
+        uploaded=1 downloaded=1 failed=0
+        """)
+        assert(transfer.first?.events.map(\.kind) == ["UPLOAD", "DOWNLOAD"])
         let sample = """
         2026-09-23T10:04:44Z 预览 [科研] 双向合并：/local → /cloud
         2026-09-23T10:04:45Z 结束 [科研]，退出码 2：CONFLICT\tmain.tex\t两侧内容不同

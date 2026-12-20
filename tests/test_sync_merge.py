@@ -45,6 +45,54 @@ class MergeTests(unittest.TestCase):
         return subprocess.run([*arguments, *extra],
                               capture_output=True, text=True, timeout=15)
 
+    def test_large_download_resume_verifies_prefix_and_atomic_result(self):
+        data = b'x' * (3 * 1024 * 1024)
+        source = self.cloud/'video.mp4'
+        target = self.local/'video.mp4'
+        source.write_bytes(data)
+        sig = sync_merge.signature(source)
+        with mock.patch.object(sync_merge, 'RESUME_BYTES', 1):
+            real = sync_merge.sync_cancel.check
+            def cancel():
+                if any(p.stat().st_size for p in self.local.glob('*.researchsync-partial')):
+                    raise sync_merge.sync_cancel.Cancelled()
+                real()
+            with mock.patch.object(sync_merge.sync_cancel, 'check', side_effect=cancel):
+                with self.assertRaises(sync_merge.sync_cancel.Cancelled):
+                    sync_merge.copy_atomic(source, target, sig, None, transfer='download')
+            self.assertFalse(target.exists())
+            partial = next(self.local.glob('*.researchsync-partial'))
+            self.assertTrue(0 < partial.stat().st_size < len(data))
+            sync_merge.copy_atomic(source, target, sig, None, transfer='download')
+            self.assertEqual(target.read_bytes(), data)
+            self.assertFalse(partial.exists())
+            target.unlink()
+            partial.write_bytes(b'wrong')
+            with self.assertRaises(OSError):
+                sync_merge.copy_atomic(source, target, sig, None, transfer='download')
+            self.assertFalse(target.exists())
+
+    def test_bulk_deletes_need_exact_preview_and_preserve_independent_changes(self):
+        for i in range(50):
+            (self.local / str(i)).write_text(str(i))
+        self.assertEqual(self.run_merge().returncode, 0)
+        for i in range(50):
+            (self.local / str(i)).unlink()
+        (self.local / 'new').write_text('new')
+        self.assertEqual(self.run_merge().returncode, 2)
+        self.assertEqual((self.cloud / 'new').read_text(), 'new')
+        self.assertTrue(all((self.cloud / str(i)).exists() for i in range(50)))
+        preview = self.run_merge('--dry-run', '--plan-json')
+        plan = json.loads(preview.stdout.split('PLAN_JSON\t')[1].splitlines()[0])
+        self.assertTrue(plan['bulk'])
+        self.assertEqual(plan['counts']['deleted'], 50)
+        (self.local / '1').write_text('1')
+        self.assertEqual(self.run_merge('--confirmed-deletions', plan['deletionID']).returncode, 2)
+        self.assertTrue((self.cloud / '2').exists())
+        (self.local / '1').unlink()
+        self.assertEqual(self.run_merge('--confirmed-deletions', plan['deletionID']).returncode, 0)
+        self.assertFalse(any((self.cloud / str(i)).exists() for i in range(50)))
+
     def test_default_keeps_both_versions_automatically(self):
         (self.local / 'paper.tex').write_text('base')
         self.assertEqual(self.run_merge(policy='keep-both').returncode, 0)
