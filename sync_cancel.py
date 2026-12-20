@@ -59,7 +59,7 @@ def run_copy(arguments):
         raise
 
 
-def configure(run_id, stop_file):
+def configure(run_id, stop_file, resume_token=None):
     if not run_id or not stop_file:
         return
     path = Path(stop_file)
@@ -71,6 +71,9 @@ def configure(run_id, stop_file):
     def watch():
         while True:
             try:
+                if resume_token and not Path(resume_token).is_file():
+                    os.kill(os.getpid(), signal.SIGUSR1)
+                    return
                 request = json.loads(path.read_text()) if not path.is_symlink() else {}
                 if request.get('runID') == run_id:
                     os.kill(os.getpid(), signal.SIGUSR1)

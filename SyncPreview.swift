@@ -13,6 +13,8 @@ struct SyncPlanItem: Decodable, Equatable {
 }
 
 struct SyncPlan: Decodable, Equatable {
+    let deletionID: String?
+    let bulk: Bool?
     let direction: String
     let items: [SyncPlanItem]
     let counts: [String: Int]

@@ -11,9 +11,10 @@ private final class SyncDetailState: ObservableObject {
 /// Activity and file issues shown inside the main overview.
 struct SyncDetailsView: View {
     @ObservedObject var model: SyncModel
+    var issuesOnly = false
     @StateObject private var state = SyncDetailState()
     private var english: Bool { usesEnglish(model.config.language) }
-    private var pairs: [SyncPair] { model.savedConfig.pairs.filter(\.enabled) }
+    private var pairs: [SyncPair] { issuesOnly ? model.affectedPairs : model.savedConfig.pairs.filter(\.enabled) }
     private var selected: SyncPair? { pairs.first { $0.id == state.selection } ?? pairs.first }
     private var canChangePolicy: Bool { !model.isSyncActive && !model.hasUnsavedChanges }
 
@@ -54,6 +55,7 @@ struct SyncDetailsView: View {
                 Text(model.pairStatus(pair).text)
                     .font(.callout).foregroundStyle(model.pairStatus(pair).color)
                 Spacer()
+                Button(model.t("preview")) { model.previewNow(pairID: pair.id) }.disabled(!model.canRun(pair))
                 Button(model.t("syncShort")) { model.syncNow(pairID: pair.id) }
                     .disabled(!model.canRun(pair))
             }
@@ -62,7 +64,7 @@ struct SyncDetailsView: View {
                                      fallback: model.pairProgress[pair.id])
             }
             if groups.contains(where: \.online) {
-                Text(english ? "Pending downloads are handled automatically during sync. Cloud-only folders stay excluded." : "待下载文件会在同步时自动处理；仅云端目录继续跳过。")
+                Text(english ? "Other files were processed. Local sync resumes automatically when OneDrive finishes downloading these files. Cloud-only folders stay excluded." : "其他文件已继续处理。OneDrive 下载完成后会自动继续同步到本地；仅云端目录继续跳过。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !groups.isEmpty {
@@ -125,7 +127,7 @@ struct SyncDetailsView: View {
         } label: {
             Label(authentication ? (english ? "OneDrive connection" : "OneDrive 登录") :
                   "\(group.folder.isEmpty ? (english ? "Root files" : "根目录文件") : group.folder) · \(group.events.count) \(english ? "files" : "项")",
-                  systemImage: group.online ? "arrow.down.circle" : "exclamationmark.circle")
+                  systemImage: group.online ? "hourglass" : "exclamationmark.triangle")
                 .foregroundStyle(group.online ? Color.secondary : Color.orange)
         }
     }

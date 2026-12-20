@@ -220,8 +220,12 @@ def sync_running(support):
 
 
 def request_stop(support=SUPPORT):
+    import cloud_downloads
+    downloads = cloud_downloads.cancel_all(Path(support) / 'download-queue')
     if not sync_running(support):
-        return {'schemaVersion': SCHEMA, 'ok': True, 'state': 'idle', 'message': '当前没有正在运行的同步。'}
+        return {'schemaVersion': SCHEMA, 'ok': True,
+                'state': 'stop_requested' if downloads else 'idle', 'downloadsStopped': downloads,
+                'message': '已停止后台下载请求。' if downloads else '当前没有正在运行的同步。'}
     active = read_json(support / 'active-sync.json')
     uuid.UUID(active['runID'])
     if type(active.get('pid')) is not int or active['pid'] <= 0:
@@ -282,6 +286,8 @@ def main(argv=None):
             native = invoke(['--status'], args.config)
             if native.returncode: raise PolicyError(native.stderr.strip() or '读取状态失败。')
             result = {'schemaVersion': SCHEMA, **json.loads(native.stdout)}
+            import cloud_downloads
+            result['backgroundDownloads'] = cloud_downloads.status()
         else:
             snapshot = policy(args.config)
             if args.command == 'check-path':
@@ -297,8 +303,10 @@ def main(argv=None):
                     if pair: arguments += ['--pair', pair['id']]
                     native = invoke(arguments, args.config)
                     exit_code = native.returncode if native.returncode >= 0 else 1
+                    pending = sum(int(value) for value in re.findall(r'(?:^|\s)pending_download=(\d+)(?=\s|$)', native.stdout))
                     result = {'schemaVersion': SCHEMA, 'ok': exit_code == 0, 'returnCode': exit_code,
-                              'state': 'stopped' if exit_code == 130 else 'complete' if exit_code == 0 else 'incomplete',
+                              'pendingDownloads': pending,
+                              'state': 'stopped' if exit_code == 130 else 'pending_download' if exit_code == 0 and pending else 'complete' if exit_code == 0 else 'incomplete',
                               'output': native.stdout.strip(), 'diagnostics': native.stderr.strip()}
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))

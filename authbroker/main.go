@@ -1,5 +1,10 @@
 // PathSync uses rclone's supported OAuth implementation and public client.
 // No user credentials or copied client secrets are embedded in this project.
+// Some tunnel routes stall on the hybrid ML-KEM ClientHello. Use Go's
+// classical key exchanges for this broker while keeping TLS verification.
+//
+//go:debug tlsmlkem=0
+
 package main
 
 import (

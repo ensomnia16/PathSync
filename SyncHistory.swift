@@ -19,11 +19,14 @@ struct SyncHistoryRecord: Identifiable {
     let sourcePath: String
     let destinationPath: String
     let isPreview: Bool
-    var finishedAt: Date?
-    var exitCode: Int?
+    var finishedAt: Date? { didSet { awaitingDownloadOnlyCache = nil } }
+    var exitCode: Int? { didSet { awaitingDownloadOnlyCache = nil } }
     var output = ""
-    var counts: [String: Int] = [:]
-    var events: [SyncHistoryEvent] = []
+    var counts: [String: Int] = [:] { didSet { awaitingDownloadOnlyCache = nil } }
+    var events: [SyncHistoryEvent] = [] { didSet { awaitingDownloadOnlyCache = nil } }
+    // Parsed on the history queue; row labels must not rescan thousands of
+    // failure details every time SwiftUI updates. Mutations invalidate it.
+    var awaitingDownloadOnlyCache: Bool?
 
     var needsManualReview: Bool {
         counts["reviews", default: 0] > 0
@@ -37,10 +40,24 @@ struct SyncHistoryRecord: Identifiable {
     var stopped: Bool { finishedAt != nil && exitCode == 130 }
 
     var awaitingDownloadOnly: Bool {
-        finishedAt != nil && exitCode == 2 && counts["online_only", default: 0] > 0
-            && counts["failed", default: 0] == counts["online_only", default: 0]
-            && !events.filter { $0.kind == "FAILED" }.isEmpty
-            && events.filter { $0.kind == "FAILED" }.allSatisfy { $0.detail.contains("仅在线文件未下载") }
+        awaitingDownloadOnlyCache ?? calculateAwaitingDownloadOnly()
+    }
+
+    private func calculateAwaitingDownloadOnly() -> Bool {
+        if finishedAt != nil && exitCode == 0 && counts["pending_download", default: 0] > 0
+            && !hasFailures && !needsManualReview && counts["pending_delete", default: 0] == 0
+            && counts["conflicts", default: 0] == 0 {
+            return true
+        }
+        guard finishedAt != nil, exitCode == 2,
+              counts["online_only", default: 0] > 0,
+              counts["failed", default: 0] == counts["online_only", default: 0] else { return false }
+        var found = false
+        for event in events where event.kind == "FAILED" {
+            found = true
+            if !event.detail.contains("仅在线文件未下载") { return false }
+        }
+        return found
     }
 
     var needsAttention: Bool {
@@ -83,7 +100,7 @@ struct SyncHistoryRecord: Identifiable {
                     backupID: last.backupID, side: last.side, reason: last.reason)
             }
             guard columns.count >= 2,
-                  ["FAILED", "SKIPPED", "CONFLICT", "KEPT_BOTH", "WOULD_KEEP_BOTH", "NEEDS_REVIEW",
+                  ["UPLOAD", "DOWNLOAD", "WAITING_DOWNLOAD", "FAILED", "SKIPPED", "CONFLICT", "KEPT_BOTH", "WOULD_KEEP_BOTH", "NEEDS_REVIEW",
                    "BACKUP", "DELETED", "PENDING_DELETE", "WOULD_DELETE", "NEWEST", "WOULD_KEEP_NEWEST",
                    "RESTORED", "RESOLVED", "REVIEW_NEWEST", "ACKNOWLEDGED"].contains(columns[0]) else { continue }
             let copy = columns.first(where: { $0.hasPrefix("copy=") }).map { String($0.dropFirst(5)) }
@@ -98,6 +115,7 @@ struct SyncHistoryRecord: Identifiable {
                                            path: columns[1], detail: detail, copyPath: copy,
                                            backupID: backupID, side: side, reason: reason))
         }
+        awaitingDownloadOnlyCache = calculateAwaitingDownloadOnly()
     }
 }
 
@@ -286,6 +304,12 @@ func syncIssueSummary(_ output: String, language: String = "zh-Hans") -> String 
     let online = failures.filter { $0.1.contains("仅在线文件未下载") }
     let other = failures.filter { !$0.1.contains("仅在线文件未下载") }
     var messages: [String] = []
+    let pending = output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("WAITING_DOWNLOAD\t") }.count
+    if pending > 0 {
+        messages.append(english
+            ? "\(pending) files are waiting for OneDrive to download. Other files were processed. Sync again after downloading finishes."
+            : "\(pending) 个文件等待 OneDrive 下载，其他文件已继续处理；下载完成后再次同步即可补齐。")
+    }
     if !online.isEmpty {
         var folders: [String: Int] = [:]
         for (path, _) in online {
@@ -335,9 +359,9 @@ struct SyncIssueGroup: Identifiable {
 }
 
 func syncIssueGroups(_ record: SyncHistoryRecord) -> [SyncIssueGroup] {
-    let failures = record.events.filter { $0.kind == "FAILED" }
+    let failures = record.events.filter { $0.kind == "FAILED" || $0.kind == "WAITING_DOWNLOAD" }
     let grouped = Dictionary(grouping: failures) { event -> String in
-        let online = event.detail.contains("仅在线文件未下载")
+        let online = event.kind == "WAITING_DOWNLOAD" || event.detail.contains("仅在线文件未下载")
         let parts = event.path.split(separator: "/")
         return (online ? "online:" : "error:") + (parts.count > 1 ? String(parts[0]) : "")
     }

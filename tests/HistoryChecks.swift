@@ -3,6 +3,13 @@ import Foundation
 @main
 struct HistoryChecks {
     static func main() throws {
+        let transfer = parseSyncHistory("""
+        2026-09-23T10:04:44Z 开始 [科研] 双向合并：/local → /cloud
+        2026-09-23T10:04:45Z 结束 [科研]，退出码 0：UPLOAD\tpaper.tex
+        DOWNLOAD\tdata.bin
+        uploaded=1 downloaded=1 failed=0
+        """)
+        assert(transfer.first?.events.map(\.kind) == ["UPLOAD", "DOWNLOAD"])
         let sample = """
         2026-09-23T10:04:44Z 预览 [科研] 双向合并：/local → /cloud
         2026-09-23T10:04:45Z 结束 [科研]，退出码 2：CONFLICT\tmain.tex\t两侧内容不同
@@ -158,6 +165,18 @@ struct HistoryChecks {
         var actionable = SyncHistoryRecord(id: 99, startedAt: Date(), pairName: "Test", direction: "双向合并", sourcePath: "/l", destinationPath: "/c", isPreview: false)
         actionable.output = onlineFailure + "\nFAILED\troot.pdf\t仅在线文件未下载\nFAILED\t../escape.txt\t仅在线文件未下载\nFAILED\tcache/a.pkgf\tOneDrive 本地目录尚未跟上服务器元数据"
         actionable.finishParsing()
+        var cachedOnline = parseSyncHistory("""
+        2026-11-13T07:00:00Z 开始 [科研] 双向合并：/local → /cloud
+        2026-11-13T07:00:01Z 结束 [科研]，退出码 2：FAILED\tCityU Meeting/a.pdf\t仅在线文件未下载
+        uploaded=0 downloaded=0 failed=1 online_only=1
+        """)[0]
+        assert(cachedOnline.awaitingDownloadOnlyCache == true)
+        assert(cachedOnline.awaitingDownloadOnly)
+        cachedOnline.counts["failed"] = 2
+        assert(!cachedOnline.awaitingDownloadOnly, "changed counters invalidate cached status")
+        cachedOnline.counts["failed"] = 1
+        cachedOnline.events = []
+        assert(!cachedOnline.awaitingDownloadOnly, "changed events invalidate cached status")
         let groups = syncIssueGroups(actionable)
         assert(groups.filter { $0.online }.count == 4)
         assert(groups.first { $0.folder == "CityU Meeting" }!.canPauseFolder)
@@ -187,6 +206,17 @@ struct HistoryChecks {
         assert(!blocked.awaitingDownloadOnly && blocked.needsAttention)
         var terminated = pendingDownload; terminated.exitCode = 15
         assert(!terminated.awaitingDownloadOnly && terminated.needsAttention)
+        let deferred = parseSyncHistory("""
+        2026-11-13T09:00:00Z 开始 [Test] 双向合并：/l → /c
+        2026-11-13T09:00:01Z 结束 [Test]，退出码 0：WAITING_DOWNLOAD\tvideo.mov\t等待 OneDrive 下载
+        uploaded=1 downloaded=2 failed=0 pending_download=1
+        """)[0]
+        assert(deferred.awaitingDownloadOnly && !deferred.hasFailures && !deferred.needsAttention)
+        assert(deferred.events.first?.kind == "WAITING_DOWNLOAD")
+        assert(syncIssueGroups(deferred).first?.online == true)
+        assert(syncIssueSummary(deferred.output).contains("等待 OneDrive 下载"))
+        var mixed = deferred; mixed.counts["failed"] = 1
+        assert(!mixed.awaitingDownloadOnly && mixed.needsAttention)
         let stoppedLog = "2026-11-08T03:12:40Z 开始 [Test] 双向合并：/local → /cloud\n2026-11-08T03:12:44Z 结束 [Test]，退出码 130：STOPPED\t用户停止\nuploaded=0 downloaded=3 failed=0 stopped=1\n2026-11-08T03:12:44Z 停止 [Test]：同步已停止\n"
         let stopped = parseSyncHistory(stoppedLog)
         assert(stopped.count == 1 && stopped[0].stopped && !stopped[0].needsAttention)

@@ -29,6 +29,7 @@ if [[ "${PATHSYNC_UI_PREVIEW:-0}" == 1 ]]; then
 fi
 cp "$source_dir/sync_tree.py" "$app/Contents/Resources/sync_tree.py"
 cp "$source_dir/sync_merge.py" "$app/Contents/Resources/sync_merge.py"
+cp "$source_dir/cloud_downloads.py" "$app/Contents/Resources/cloud_downloads.py"
 cp "$source_dir/authbroker/THIRD_PARTY_NOTICES.txt" "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 cp "$source_dir/authbroker/RCLONE-LICENSE" "$app/Contents/Resources/RCLONE-LICENSE"
 cp "$source_dir/graph_index.py" "$app/Contents/Resources/graph_index.py"
@@ -86,7 +87,7 @@ else
 fi
 
 swiftc "${swift_flags[@]}" -module-cache-path "$module_cache" -target "$architecture-apple-macosx13.0" -parse-as-library -O \
-    -o "$app/Contents/MacOS/PathSync" "$source_dir/OneDriveConnection.swift" "$source_dir/ResearchSync.swift" "$source_dir/SyncHistory.swift" "$source_dir/SyncPreview.swift" "$source_dir/Shortcuts.swift" "$source_dir/ApplicationIdentity.swift" "$source_dir/CodeSigningIdentity.swift" "$source_dir/CloudOnlyStorage.swift" "$source_dir/StorageAnalysisView.swift" "$source_dir/MenuBarState.swift" "$source_dir/MenuBarController.swift" "$source_dir/HistoryPage.swift" "$source_dir/SyncUI.swift" "$source_dir/NativeUI.swift" "$source_dir/SyncDetailsView.swift" "$source_dir/SyncProgress.swift" "$source_dir/SyncNotifications.swift" "$source_dir/UpdateChecker.swift" "$source_dir/UpdateInstaller.swift" "$source_dir/OneDriveRules.swift" "$source_dir/LatexDiff.swift" "$source_dir/CodexSummary.swift"
+    -o "$app/Contents/MacOS/PathSync" "$source_dir/OneDriveConnection.swift" "$source_dir/ResearchSync.swift" "$source_dir/SyncCoordinator.swift" "$source_dir/SyncConfiguration.swift" "$source_dir/SyncModel.swift" "$source_dir/ReviewSheets.swift" "$source_dir/SettingsPage.swift" "$source_dir/FolderPage.swift" "$source_dir/WorkspacePages.swift" "$source_dir/SyncPresentation.swift" "$source_dir/CloudOnlySection.swift" "$source_dir/MenuBarPanel.swift" "$source_dir/SyncHistory.swift" "$source_dir/SyncPreview.swift" "$source_dir/Shortcuts.swift" "$source_dir/ApplicationIdentity.swift" "$source_dir/CodeSigningIdentity.swift" "$source_dir/CloudOnlyStorage.swift" "$source_dir/StorageAnalysisView.swift" "$source_dir/MenuBarState.swift" "$source_dir/MenuBarController.swift" "$source_dir/HistoryPage.swift" "$source_dir/SyncUI.swift" "$source_dir/NativeUI.swift" "$source_dir/SyncDetailsView.swift" "$source_dir/SyncProgress.swift" "$source_dir/SyncNotifications.swift" "$source_dir/UpdateChecker.swift" "$source_dir/UpdateInstaller.swift" "$source_dir/OneDriveRules.swift" "$source_dir/LatexDiff.swift" "$source_dir/CodexSummary.swift"
 if [[ "${PATHSYNC_UI_PREVIEW:-0}" == 1 ]]; then
     /usr/bin/codesign --force --sign - "$app/Contents/Resources/QuickXorHash.dylib"
     /usr/bin/codesign --force --sign - "$app"

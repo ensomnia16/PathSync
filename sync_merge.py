@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -408,10 +409,50 @@ def anchor_directory_snapshot(directory, files):
     return {'files': anchored_files, 'dirs': anchored_dirs}
 
 
+RESUME_BYTES = 64 * 1024 * 1024
+
+
+def copy_large_download(source, partial, size):
+    """Resume the local copy only after checking every existing byte."""
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CREAT
+    with os.fdopen(os.open(partial, flags, 0o600), 'r+b') as out, source.open('rb') as inp:
+        info = os.fstat(out.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise OSError('暂存文件不安全，已跳过')
+        chunk = 1024 * 1024
+        while data := out.read(chunk):
+            sync_cancel.check()
+            if data != inp.read(len(data)):
+                raise OSError('暂存内容与源文件不一致，请重新同步')
+        start = out.tell()
+        begin = last = time.monotonic()
+        while data := inp.read(chunk):
+            sync_cancel.check()
+            out.write(data)
+            now = time.monotonic()
+            if now - last >= 0.5 or out.tell() == size:
+                speed = int((out.tell() - start) / max(now - begin, 0.001))
+                print(f'PROGRESS\tCOPY\tdownload\t{out.tell()}\t{size}\t{speed}', flush=True)
+                last = now
+        out.flush()
+        os.fsync(out.fileno())
+        if not os.path.samestat(os.fstat(out.fileno()), partial.lstat()):
+            raise OSError('暂存文件发生变化')
+    shutil.copystat(source, partial, follow_symlinks=False)
+
+
 def copy_atomic(source, destination, source_sig, destination_sig,
-                expected_source_hash=None, expected_destination_hash=None):
+                expected_source_hash=None, expected_destination_hash=None, transfer=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
+    resumable = transfer == 'download' and source_sig[0] >= RESUME_BYTES
+    keep_partial = False
     temporary = destination.with_name(destination.name + '.researchsync-partial')
+    if resumable:
+        key = hashlib.sha256(os.fsencode(destination.name)).hexdigest()
+        temporary = destination.with_name('.pathsync-' + key + '.researchsync-partial')
+        if temporary.is_symlink() or (temporary.exists() and (not temporary.is_file()
+                or temporary.lstat().st_nlink != 1 or temporary.lstat().st_uid != os.getuid())):
+            raise OSError('下载暂存路径异常，未修改')
     try:
         source_hash = expected_source_hash or digest(source)
         destination_hash = (expected_destination_hash if expected_destination_hash is not None
@@ -420,16 +461,28 @@ def copy_atomic(source, destination, source_sig, destination_sig,
                 or digest(source) != source_hash
                 or (destination_sig is not None and digest(destination) != destination_hash)):
             raise OSError('文件在复制前发生变化，已跳过本次复制')
-        if temporary.exists() or temporary.is_symlink():
-            temporary.unlink()
-        shutil.copy2(source, temporary)
+        if resumable:
+            try:
+                copy_large_download(source, temporary, source_sig[0])
+            except sync_cancel.Cancelled:
+                keep_partial = True
+                raise
+        else:
+            if temporary.exists() or temporary.is_symlink():
+                temporary.unlink()
+            started = time.monotonic()
+            shutil.copy2(source, temporary)
+            elapsed = time.monotonic() - started
+            if transfer and elapsed >= 0.25:
+                size = source_sig[0]
+                print(f'PROGRESS\tCOPY\t{transfer}\t{size}\t{size}\t{int(size / elapsed)}', flush=True)
         if (signature(source) != source_sig or signature(destination) != destination_sig
                 or digest(source) != source_hash or digest(temporary) != source_hash
                 or (destination_sig is not None and digest(destination) != destination_hash)):
             raise OSError('文件在复制过程中发生变化，已跳过本次复制')
         os.replace(temporary, destination)
     finally:
-        if temporary.exists() or temporary.is_symlink():
+        if not keep_partial and (temporary.exists() or temporary.is_symlink()):
             temporary.unlink()
 
 
@@ -673,12 +726,12 @@ def copy_protected(args, source, destination, source_sig, destination_sig,
     if destination_side == 'local' and destination_sig is None and not hasattr(args, 'released_metadata'):
         args.released_metadata = cloud_only.released_file_metadata(args.local, args.state)
     copy_atomic(source, destination, source_sig, destination_sig,
-                source_hash, destination_hash)
+                source_hash, destination_hash, transfer='download' if destination_side == 'local' else 'upload')
     if destination_side == 'local' and destination_sig is None:
         cloud_only.restore_file_metadata(args.local, name, source_hash, args.released_metadata)
 
 
-def delete_protected(args, root, name, side):
+def delete_protected(args, root, name, side, expected=None, missing_root=None):
     target = safe_path(root, name)
     before = signature(target)
     if before is None:
@@ -690,6 +743,9 @@ def delete_protected(args, root, name, side):
     backed_up_hash = backup_manifest(args, backup_id)['sha256']
     if signature(target) != before or digest(target) != backed_up_hash:
         raise OSError('删除前文件发生变化，已取消删除')
+    if expected is not None and (backed_up_hash != expected or
+                                 signature(safe_path(missing_root, name)) is not None):
+        raise OSError('删除计划已变化，请重新预览')
     target.unlink()
     print(f'DELETED\t{name}\tside={side}')
 
@@ -856,6 +912,38 @@ def preserve_both(args, local, cloud, name, local_sig, cloud_sig, hashes,
     return sidecar_name, backup_dir
 
 
+def refreshed_equal(index, name, local, cloud):
+    """Only confirm equality. Never infer a transfer or deletion from a stale mirror."""
+    entry = index.entries[name]
+    if (not getattr(index, 'fresh', False) or not entry.get('etag')
+            or not entry.get('id') or entry.get('kind') == 'package'
+            or name.endswith('.pkgf') or entry.get('mtime') is None):
+        return None
+    paths = [safe_path(root, name) for root in (local, cloud)]
+    sigs = [signature(path) for path in paths]
+    if any(not sig or sig[0] != entry['size'] for sig in sigs):
+        return None
+    if any(is_dataless(path) for path in paths):
+        return None
+    from urllib.parse import quote
+    url = ('https://graph.microsoft.com/v1.0/drives/' + quote(index.drive_id, safe='')
+           + '/items/' + quote(entry['id'], safe='') + '?$select=id,eTag,size,file')
+    item = index.fetch(url)
+    if (not isinstance(item, dict) or item.get('id') != entry['id']
+            or item.get('eTag') != entry['etag'] or item.get('size') != entry['size']):
+        return None
+    file = item.get('file')
+    hashes = file.get('hashes') if isinstance(file, dict) else None
+    sha = hashes.get('sha256Hash') if isinstance(hashes, dict) else None
+    if not isinstance(sha, str) or len(sha) != 64:
+        return None
+    for path in paths:
+        sync_cancel.check()
+        if graph_index.content_hashes(path)['sha256'] != sha.lower():
+            return None
+    return sigs, sha.lower()
+
+
 def sync_files(args, local, cloud, files, conflicts):
     try:
         return _sync_files(args, local, cloud, files, conflicts)
@@ -873,6 +961,7 @@ def sync_files(args, local, cloud, files, conflicts):
 
 
 def _sync_files(args, local, cloud, files, conflicts):
+    defer_online_downloads = getattr(args, 'defer_online_downloads', False)
     if args.conflict_policy == 'keep-both':
         # Automatic keep-both needs no follow-up: both versions are already on
         # both sides and in the history, so no review stays pending.
@@ -930,7 +1019,8 @@ def _sync_files(args, local, cloud, files, conflicts):
     names = local_names | cloud_names | set(active_files) | set(active_conflicts) | index_unverified
     counts = {'uploaded': 0, 'downloaded': 0, 'unchanged': 0,
               'kept_both': 0, 'newest': 0, 'deleted': 0, 'backups': 0,
-              'skipped': 0, 'conflicts': 0, 'reviews': 0, 'failed': 0, 'online_only': 0}
+              'skipped': 0, 'conflicts': 0, 'reviews': 0, 'failed': 0, 'online_only': 0,
+              'pending_download': 0}
     args._counts = counts
 
     def aligned(path_name, local_sig, cloud_sig, content_hash):
@@ -1129,7 +1219,8 @@ def _sync_files(args, local, cloud, files, conflicts):
             return True
 
     online_only = []
-    if args.hydrate_online_only and args.download_online_content and not args.dry_run:
+    if (args.hydrate_online_only and args.download_online_content and not args.dry_run
+            and not defer_online_downloads):
         online_only = sorted((name for name in cloud_names
                               if name not in tree_record_names and not blocked(name)
                               and is_dataless(cloud / name) and needs_cloud_content(name)),
@@ -1139,12 +1230,22 @@ def _sync_files(args, local, cloud, files, conflicts):
         counts['online_only'] = len(online_only)
     # A preview never downloads placeholders; it reports them instead.
     ordered_names = sorted(names - new_cloud_only) + import_names
-    prefetch = CloudPrefetch(cloud, [] if args.dry_run or not args.download_online_content or args.direction == 'upload' else import_names, online_only,
+    prefetch = CloudPrefetch(cloud, [] if args.dry_run or defer_online_downloads or not args.download_online_content or args.direction == 'upload' else import_names, online_only,
                              order=ordered_names)
     args._prefetch = prefetch
     total_names = len(ordered_names)
     print(f'PROGRESS\tPROCESS\t0\t{total_names}', flush=True)
-    for processed, name in enumerate(ordered_names, 1):
+    # Ready files keep moving while OneDrive downloads placeholders. Recheck
+    # each deferred path once at the end, without waiting or changing its anchor.
+    work_items = deque((name, False) for name in ordered_names)
+    # Collect the complete set before propagating even the first deletion.
+    deletions = []
+    refresh_budget = 8
+    processed = 0
+    while work_items:
+        name, retry_download = work_items.popleft()
+        if not retry_download:
+            processed += 1
         sync_cancel.check()
         if total_names <= 128 or processed % 128 == 0 or name in prefetch.futures:
             print(f'PROGRESS\tPROCESS\t{processed - 1}\t{total_names}', flush=True)
@@ -1154,6 +1255,20 @@ def _sync_files(args, local, cloud, files, conflicts):
             counts['skipped'] += 1
             continue
         if name in index_unverified:
+            if refresh_budget and name not in conflicts and name in local_names and name in cloud_names:
+                refresh_budget -= 1
+                try:
+                    equal = refreshed_equal(index, name, local, cloud)
+                    if equal:
+                        (left, right), sha = equal
+                        record = aligned(name, left, right, sha)
+                        if signature(local / name) == left and signature(cloud / name) == right:
+                            if not args.dry_run:
+                                next_files[name] = record
+                            counts['unchanged'] += 1
+                            continue
+                except OSError:
+                    pass  # The original protection below remains in force.
             detail = ('云端包尚无可唯一确认的本机包目录；请在 OneDrive 中查看该包，所有同名文件均已保留'
                       if name.endswith('.pkgf') else 'OneDrive 本地目录尚未跟上服务器元数据；保留文件与基线')
             print(f'FAILED\t{name}\t{detail}')
@@ -1259,9 +1374,37 @@ def _sync_files(args, local, cloud, files, conflicts):
                 counts['online_only'] += 1
                 continue
 
+            if (defer_online_downloads and not args.dry_run and cloud_sig is not None
+                    and is_dataless(cloud_file)):
+                if not retry_download:
+                    config = getattr(args, 'download_config', None)
+                    pair_id = getattr(args, 'download_pair', None)
+                    if config and pair_id:
+                        import cloud_downloads
+                        try:
+                            cloud_downloads.enqueue(config, pair_id, local, cloud, name,
+                                run_id=getattr(args, 'run_id', None), stop_file=getattr(args, 'stop_file', None),
+                                direction=args.direction)
+                        except (OSError, ValueError, sqlite3.Error) as error:
+                            raise OSError(f'无法发起 OneDrive 后台下载：{error}')
+                    work_items.append((name, True))
+                else:
+                    print(f'WAITING_DOWNLOAD\t{name}\t等待 OneDrive 下载；已继续处理其他文件，下载完成后自动继续同步', flush=True)
+                    print(f'PROGRESS\tDOWNLOAD_PENDING\t{name}', flush=True)
+                    counts['pending_download'] += 1
+                continue
+
             if not args.download_online_content and cloud_sig is not None and is_dataless(cloud_file):
                 counts['online_only'] += 1
             print(f'PROGRESS\tPROCESS\t{processed - 1}\t{total_names}', flush=True)
+            # Do not reorder ready files behind the OneDrive retry queue.
+            if not args.dry_run and previous and local_sig and cloud_sig:
+                recent = max(local_sig[1], cloud_sig[1])
+                if 0 <= time.time_ns() - recent < 250_000_000:
+                    time.sleep(0.12)
+                    sync_cancel.check()
+                    if signature(local_file) != local_sig or signature(cloud_file) != cloud_sig:
+                        raise OSError('文件仍在编辑，已保留双方版本，请稍后重试')
             print(f'PROGRESS\tFILE\t{name}', flush=True)
             local_file = safe_path(local, name)
             cloud_file = safe_path(cloud, name)
@@ -1402,30 +1545,55 @@ def _sync_files(args, local, cloud, files, conflicts):
                 counts['skipped'] += 1
                 continue
             source_sig = local_sig if upload else cloud_sig
+            if source_sig is None:
+                side = 'cloud' if upload else 'local'
+                deletions.append((name, side, hashes[1] if upload else hashes[0]))
+                if args.dry_run:
+                    print(f'WOULD_DELETE\t{name}\tside={side}')
+                    planned('delete', name, side=side)
+                    counts['deleted'] += 1
+                continue
             if not args.dry_run:
-                if source_sig is None:
-                    delete_protected(args, cloud if upload else local, name,
-                                     'cloud' if upload else 'local')
-                    next_files[name] = aligned(name, None, None, None)
-                else:
-                    copy_protected(args, local_file if upload else cloud_file,
-                                   cloud_file if upload else local_file,
-                                   source_sig, cloud_sig if upload else local_sig,
-                                   name, 'cloud' if upload else 'local')
-                    next_files[name] = aligned(name, signature(local_file), signature(cloud_file),
-                                               hashes[0] if upload else hashes[1])
+                copy_protected(args, local_file if upload else cloud_file,
+                               cloud_file if upload else local_file,
+                               source_sig, cloud_sig if upload else local_sig,
+                               name, 'cloud' if upload else 'local')
+                next_files[name] = aligned(name, signature(local_file), signature(cloud_file),
+                                           hashes[0] if upload else hashes[1])
                 clear_pending(next_conflicts, name)
+                if not any(char in name for char in '\t\r\n'):
+                    print(('UPLOAD' if upload else 'DOWNLOAD') + '\t' + name)
             else:
-                if source_sig is None:
-                    print(f'WOULD_DELETE\t{name}\tside={"cloud" if upload else "local"}')
-                    planned('delete', name, side='cloud' if upload else 'local')
-                else:
-                    planned('upload' if upload else 'download', name, size=source_sig[0])
-            counts['deleted' if source_sig is None else 'uploaded' if upload else 'downloaded'] += 1
+                planned('upload' if upload else 'download', name, size=source_sig[0])
+            counts['uploaded' if upload else 'downloaded'] += 1
         except (OSError, ValueError) as error:
             print(f'FAILED\t{name}\t{error}')
             planned('failed', name, detail=str(error))
             counts['failed'] += 1
+
+    # Bind confirmation to the pair, direction, paths, sides and surviving contents.
+    manifest = [str(local), str(cloud), args.direction, sorted(deletions)]
+    deletion_id = hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
+    approved = getattr(args, 'confirmed_deletions', None)
+    bulk = len(deletions) >= 50
+    if not args.dry_run and deletions:
+        if (bulk or approved is not None) and approved != deletion_id:
+            print(f'FAILED\t{deletions[0][0]}\t已拦截 {len(deletions)} 项删除，请重新预览并确认\treason=delete_review')
+            counts['failed'] += 1
+        else:
+            for name, side, expected in deletions:
+                sync_cancel.check()
+                target, missing = (cloud, local) if side == 'cloud' else (local, cloud)
+                try:
+                    if signature(safe_path(missing, name)) is not None:
+                        raise OSError('文件已重新出现，请重新预览')
+                    delete_protected(args, target, name, side, expected, missing)
+                    next_files[name] = aligned(name, None, None, None)
+                    clear_pending(next_conflicts, name)
+                    counts['deleted'] += 1
+                except (OSError, ValueError) as error:
+                    print(f'FAILED\t{name}\t{error}')
+                    counts['failed'] += 1
 
     print(f'PROGRESS\tPROCESS\t{total_names}\t{total_names}', flush=True)
     print('PROGRESS\tFINALIZE\tpackages', flush=True)
@@ -1491,7 +1659,7 @@ def _sync_files(args, local, cloud, files, conflicts):
         prune_backups(args, args.backup_retention_days)
     counts['backups'] = args.backup_count
     if args.plan_json:
-        print('PLAN_JSON\t' + json.dumps({'direction': args.direction, 'items': plan,
+        print('PLAN_JSON\t' + json.dumps({'direction': args.direction, 'items': plan, 'deletionID': deletion_id, 'bulk': bulk,
                                           'counts': counts}, ensure_ascii=False))
     print(' '.join(f'{key}={value}' for key, value in counts.items()))
     return 2 if counts['conflicts'] or counts['failed'] else 0
@@ -1854,11 +2022,17 @@ def main():
                         help='retire selected local baselines only, without scanning or syncing data')
     parser.add_argument('--download-online-content', action='store_true',
                         help='explicitly allow reading and downloading cloud placeholders; default never materializes them')
+    parser.add_argument('--download-config', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--download-pair', help=argparse.SUPPRESS)
+    parser.add_argument('--defer-online-downloads', action='store_true',
+                        help='process ready files first; report remaining placeholders as pending downloads, not failures')
     parser.add_argument('--hydrate-online-only', action='store_true',
                         help='download online-only cloud files the merge must read before comparing')
+    parser.add_argument('--confirmed-deletions')
     parser.add_argument('--graph-auth-helper', type=Path)
     parser.add_argument('--run-id')
     parser.add_argument('--stop-file', type=Path)
+    parser.add_argument('--resume-token', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--onedrive-root', type=Path)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--plan-json', action='store_true',
@@ -1874,7 +2048,7 @@ def main():
     parser.add_argument('--migrate-backups', action='store_true',
                         help='move existing local backups to --backup-root, verifying each copy')
     args = parser.parse_args()
-    sync_cancel.configure(args.run_id, args.stop_file)
+    sync_cancel.configure(args.run_id, args.stop_file, getattr(args, 'resume_token', None))
     if (args.backup_root is None) != (args.backup_subpath is None):
         parser.error('--backup-root and --backup-subpath must be given together')
     if args.migrate_backups and (args.backup_root is None or args.resolve or args.acknowledge

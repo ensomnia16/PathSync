@@ -9,6 +9,10 @@ struct SyncProgressChecks {
         let first = UUID(), second = UUID()
         var item = SyncPairProgress(id: first)
         func event(_ line: String) -> [Substring] { line.split(separator: "\t") }
+        assert(item.consume(event("PROGRESS\tCOPY\tdownload\t50\t100\t10")))
+        assert(item.copyRate == 10 && item.copyTotal == 100)
+        assert(item.consume(event("PROGRESS\tGRAPH\tRETRY\t2")))
+        assert(item.retryAttempt == 2 && item.copyRate == nil)
         assert(item.consume(event("PROGRESS\tSCAN\tlocal\t12\t500")))
         assert(item.fraction == nil, "scanning has no known total")
         assert(item.consume(event("PROGRESS\tGRAPH\tPAGE\t2\t100")))
@@ -20,6 +24,10 @@ struct SyncProgressChecks {
         assert(item.fraction == 0.5 && item.downloadsRead == 8, "interleaved downloads must preserve file-check progress")
         assert(item.consume(event("PROGRESS\tWAIT\tfoo/bar.pdf\t20")))
         assert(item.fraction == 0.5 && item.waitSeconds == 20 && item.currentFile == "foo/bar.pdf")
+        assert(item.consume(event("PROGRESS\tDOWNLOAD_PENDING\tfoo/bar.pdf")))
+        assert(item.pendingDownloads == 1)
+        var waiting = item; waiting.state = .pendingDownload
+        assert(waiting.label(language: "zh-Hans") == "等待 OneDrive 下载")
         let before = item
         assert(!item.consume(event("PROGRESS\tPROCESS\t300\t256")))
         assert(!item.consume(event("PROGRESS\tPROCESS\t-1\t256")))
@@ -52,6 +60,11 @@ struct SyncProgressChecks {
         assert(FileManager.default.fileExists(atPath: path))
         next.finish()
         assert(!FileManager.default.fileExists(atPath: path))
+        let queuePath = root.appendingPathComponent("queue.json").path
+        try Data(#"{"queued":0,"downloading":0,"failed":0,"errors":[]}"#.utf8).write(to: URL(fileURLWithPath: queuePath))
+        assert(BackgroundDownloadSnapshot.read(at: queuePath).resuming == nil, "older summaries remain readable")
+        try Data(#"{"queued":0,"downloading":0,"resuming":2,"failed":0,"errors":[]}"#.utf8).write(to: URL(fileURLWithPath: queuePath))
+        assert(BackgroundDownloadSnapshot.read(at: queuePath).resuming == 2)
         print("Stage counters, interleaved downloads, unknown totals, concurrent writers and run isolation passed.")
     }
 }
