@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -856,6 +857,38 @@ def preserve_both(args, local, cloud, name, local_sig, cloud_sig, hashes,
     return sidecar_name, backup_dir
 
 
+def refreshed_equal(index, name, local, cloud):
+    """Only confirm equality. Never infer a transfer or deletion from a stale mirror."""
+    entry = index.entries[name]
+    if (not getattr(index, 'fresh', False) or not entry.get('etag')
+            or not entry.get('id') or entry.get('kind') == 'package'
+            or name.endswith('.pkgf') or entry.get('mtime') is None):
+        return None
+    paths = [safe_path(root, name) for root in (local, cloud)]
+    sigs = [signature(path) for path in paths]
+    if any(not sig or sig[0] != entry['size'] for sig in sigs):
+        return None
+    if any(is_dataless(path) for path in paths):
+        return None
+    from urllib.parse import quote
+    url = ('https://graph.microsoft.com/v1.0/drives/' + quote(index.drive_id, safe='')
+           + '/items/' + quote(entry['id'], safe='') + '?$select=id,eTag,size,file')
+    item = index.fetch(url)
+    if (not isinstance(item, dict) or item.get('id') != entry['id']
+            or item.get('eTag') != entry['etag'] or item.get('size') != entry['size']):
+        return None
+    file = item.get('file')
+    hashes = file.get('hashes') if isinstance(file, dict) else None
+    sha = hashes.get('sha256Hash') if isinstance(hashes, dict) else None
+    if not isinstance(sha, str) or len(sha) != 64:
+        return None
+    for path in paths:
+        sync_cancel.check()
+        if graph_index.content_hashes(path)['sha256'] != sha.lower():
+            return None
+    return sigs, sha.lower()
+
+
 def sync_files(args, local, cloud, files, conflicts):
     try:
         return _sync_files(args, local, cloud, files, conflicts)
@@ -873,6 +906,7 @@ def sync_files(args, local, cloud, files, conflicts):
 
 
 def _sync_files(args, local, cloud, files, conflicts):
+    defer_online_downloads = getattr(args, 'defer_online_downloads', False)
     if args.conflict_policy == 'keep-both':
         # Automatic keep-both needs no follow-up: both versions are already on
         # both sides and in the history, so no review stays pending.
@@ -930,7 +964,8 @@ def _sync_files(args, local, cloud, files, conflicts):
     names = local_names | cloud_names | set(active_files) | set(active_conflicts) | index_unverified
     counts = {'uploaded': 0, 'downloaded': 0, 'unchanged': 0,
               'kept_both': 0, 'newest': 0, 'deleted': 0, 'backups': 0,
-              'skipped': 0, 'conflicts': 0, 'reviews': 0, 'failed': 0, 'online_only': 0}
+              'skipped': 0, 'conflicts': 0, 'reviews': 0, 'failed': 0, 'online_only': 0,
+              'pending_download': 0}
     args._counts = counts
 
     def aligned(path_name, local_sig, cloud_sig, content_hash):
@@ -1129,7 +1164,8 @@ def _sync_files(args, local, cloud, files, conflicts):
             return True
 
     online_only = []
-    if args.hydrate_online_only and args.download_online_content and not args.dry_run:
+    if (args.hydrate_online_only and args.download_online_content and not args.dry_run
+            and not defer_online_downloads):
         online_only = sorted((name for name in cloud_names
                               if name not in tree_record_names and not blocked(name)
                               and is_dataless(cloud / name) and needs_cloud_content(name)),
@@ -1139,12 +1175,20 @@ def _sync_files(args, local, cloud, files, conflicts):
         counts['online_only'] = len(online_only)
     # A preview never downloads placeholders; it reports them instead.
     ordered_names = sorted(names - new_cloud_only) + import_names
-    prefetch = CloudPrefetch(cloud, [] if args.dry_run or not args.download_online_content or args.direction == 'upload' else import_names, online_only,
+    prefetch = CloudPrefetch(cloud, [] if args.dry_run or defer_online_downloads or not args.download_online_content or args.direction == 'upload' else import_names, online_only,
                              order=ordered_names)
     args._prefetch = prefetch
     total_names = len(ordered_names)
     print(f'PROGRESS\tPROCESS\t0\t{total_names}', flush=True)
-    for processed, name in enumerate(ordered_names, 1):
+    # Ready files keep moving while OneDrive downloads placeholders. Recheck
+    # each deferred path once at the end, without waiting or changing its anchor.
+    work_items = deque((name, False) for name in ordered_names)
+    refresh_budget = 8
+    processed = 0
+    while work_items:
+        name, retry_download = work_items.popleft()
+        if not retry_download:
+            processed += 1
         sync_cancel.check()
         if total_names <= 128 or processed % 128 == 0 or name in prefetch.futures:
             print(f'PROGRESS\tPROCESS\t{processed - 1}\t{total_names}', flush=True)
@@ -1154,6 +1198,20 @@ def _sync_files(args, local, cloud, files, conflicts):
             counts['skipped'] += 1
             continue
         if name in index_unverified:
+            if refresh_budget and name not in conflicts and name in local_names and name in cloud_names:
+                refresh_budget -= 1
+                try:
+                    equal = refreshed_equal(index, name, local, cloud)
+                    if equal:
+                        (left, right), sha = equal
+                        record = aligned(name, left, right, sha)
+                        if signature(local / name) == left and signature(cloud / name) == right:
+                            if not args.dry_run:
+                                next_files[name] = record
+                            counts['unchanged'] += 1
+                            continue
+                except OSError:
+                    pass  # The original protection below remains in force.
             detail = ('云端包尚无可唯一确认的本机包目录；请在 OneDrive 中查看该包，所有同名文件均已保留'
                       if name.endswith('.pkgf') else 'OneDrive 本地目录尚未跟上服务器元数据；保留文件与基线')
             print(f'FAILED\t{name}\t{detail}')
@@ -1257,6 +1315,26 @@ def _sync_files(args, local, cloud, files, conflicts):
                 # Comparing needs the content, and a preview must not download it.
                 planned('online', name, size=cloud_sig[0])
                 counts['online_only'] += 1
+                continue
+
+            if (defer_online_downloads and not args.dry_run and cloud_sig is not None
+                    and is_dataless(cloud_file)):
+                if not retry_download:
+                    config = getattr(args, 'download_config', None)
+                    pair_id = getattr(args, 'download_pair', None)
+                    if config and pair_id:
+                        import cloud_downloads
+                        try:
+                            cloud_downloads.enqueue(config, pair_id, local, cloud, name,
+                                run_id=getattr(args, 'run_id', None), stop_file=getattr(args, 'stop_file', None),
+                                direction=args.direction)
+                        except (OSError, ValueError, sqlite3.Error) as error:
+                            raise OSError(f'无法发起 OneDrive 后台下载：{error}')
+                    work_items.append((name, True))
+                else:
+                    print(f'WAITING_DOWNLOAD\t{name}\t等待 OneDrive 下载；已继续处理其他文件，下载完成后自动继续同步', flush=True)
+                    print(f'PROGRESS\tDOWNLOAD_PENDING\t{name}', flush=True)
+                    counts['pending_download'] += 1
                 continue
 
             if not args.download_online_content and cloud_sig is not None and is_dataless(cloud_file):
@@ -1854,11 +1932,16 @@ def main():
                         help='retire selected local baselines only, without scanning or syncing data')
     parser.add_argument('--download-online-content', action='store_true',
                         help='explicitly allow reading and downloading cloud placeholders; default never materializes them')
+    parser.add_argument('--download-config', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--download-pair', help=argparse.SUPPRESS)
+    parser.add_argument('--defer-online-downloads', action='store_true',
+                        help='process ready files first; report remaining placeholders as pending downloads, not failures')
     parser.add_argument('--hydrate-online-only', action='store_true',
                         help='download online-only cloud files the merge must read before comparing')
     parser.add_argument('--graph-auth-helper', type=Path)
     parser.add_argument('--run-id')
     parser.add_argument('--stop-file', type=Path)
+    parser.add_argument('--resume-token', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--onedrive-root', type=Path)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--plan-json', action='store_true',
@@ -1874,7 +1957,7 @@ def main():
     parser.add_argument('--migrate-backups', action='store_true',
                         help='move existing local backups to --backup-root, verifying each copy')
     args = parser.parse_args()
-    sync_cancel.configure(args.run_id, args.stop_file)
+    sync_cancel.configure(args.run_id, args.stop_file, getattr(args, 'resume_token', None))
     if (args.backup_root is None) != (args.backup_subpath is None):
         parser.error('--backup-root and --backup-subpath must be given together')
     if args.migrate_backups and (args.backup_root is None or args.resolve or args.acknowledge

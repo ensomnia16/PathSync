@@ -62,7 +62,7 @@ struct SyncDetailsView: View {
                                      fallback: model.pairProgress[pair.id])
             }
             if groups.contains(where: \.online) {
-                Text(english ? "Pending downloads are handled automatically during sync. Cloud-only folders stay excluded." : "待下载文件会在同步时自动处理；仅云端目录继续跳过。")
+                Text(english ? "Other files were processed. Local sync resumes automatically when OneDrive finishes downloading these files. Cloud-only folders stay excluded." : "其他文件已继续处理。OneDrive 下载完成后会自动继续同步到本地；仅云端目录继续跳过。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !groups.isEmpty {
@@ -125,7 +125,7 @@ struct SyncDetailsView: View {
         } label: {
             Label(authentication ? (english ? "OneDrive connection" : "OneDrive 登录") :
                   "\(group.folder.isEmpty ? (english ? "Root files" : "根目录文件") : group.folder) · \(group.events.count) \(english ? "files" : "项")",
-                  systemImage: group.online ? "arrow.down.circle" : "exclamationmark.circle")
+                  systemImage: group.online ? "hourglass" : "exclamationmark.triangle")
                 .foregroundStyle(group.online ? Color.secondary : Color.orange)
         }
     }

@@ -21,6 +21,12 @@ struct MenuBarStateChecks {
                                        uiBusy: false, workerRunning: false, hasIssues: true) == .attention)
         assert(SyncMenuBarState.resolve(scheduleEnabled: true, hasEnabledPairs: true,
                                        uiBusy: true, workerRunning: false, hasIssues: true) == .syncing)
+        assert(SyncMenuBarState.resolve(scheduleEnabled: true, hasEnabledPairs: true,
+                                       uiBusy: false, workerRunning: false, hasIssues: true,
+                                       hasPendingDownloads: true) == .attention)
+        assert(SyncMenuBarState.resolve(scheduleEnabled: true, hasEnabledPairs: true,
+                                       uiBusy: true, workerRunning: false,
+                                       hasPendingDownloads: true) == .syncing)
         var config = SyncConfig()
         config.scheduleMode = "interval"
         config.intervalHours = 12
@@ -89,6 +95,17 @@ struct MenuBarStateChecks {
         awaiting.output = "FAILED\ta.txt\t仅在线文件未下载\nfailed=1 online_only=1"
         awaiting.finishParsing()
         assert(syncStatusResult(awaiting) == "pending_download")
+        var deferred = recovered
+        deferred.counts = ["failed": 0, "pending_download": 2]
+        model.history = [deferred]
+        assert(syncStatusResult(deferred) == "pending_download")
+        assert(model.menuBarState == .waiting)
+        assert(model.statusHeadline == "等待 OneDrive 下载")
+        assert(model.syncStatusNote?.contains("2 个文件") == true)
+        assert(model.pairStatus(pair).text == "等待 OneDrive 下载")
+        deferred.counts["failed"] = 1
+        model.history = [deferred]
+        assert(syncStatusResult(deferred) == "incomplete" && model.menuBarState == .attention)
         model.history = [stopped]
         assert(model.menuBarState == .enabled)
         assert(model.pairStatus(pair).text == "已停止")
@@ -152,6 +169,6 @@ struct MenuBarStateChecks {
             assert(live.menuBarState == .attention)
             print("Installed configuration and actual truncated log resolve to: " + live.menuBarState.rawValue)
         }
-        print("Four icon states, failure recovery, saved settings, native template sizes and external-worker lock checks passed.")
+        print("Five icon states, failure recovery, saved settings, native template sizes and external-worker lock checks passed.")
     }
 }

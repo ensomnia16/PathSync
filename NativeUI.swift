@@ -87,14 +87,23 @@ extension SyncModel {
     var syncStatusNote: String? {
         if isSyncActive { return statusDetail }
         if hasUnsavedChanges { return t("menubarSaveHint") }
-        return menuBarIssueSummary
+        if let issue = menuBarIssueSummary { return issue }
+        if hasPendingDownloads {
+            let count = savedConfig.pairs.filter(\.enabled).reduce(0) {
+                $0 + (lastRecord(for: $1)?.counts["pending_download"] ?? lastRecord(for: $1)?.counts["online_only"] ?? 0)
+            }
+            return config.language == "en"
+                ? "\(count) files are waiting for OneDrive. Other files were processed; local sync resumes automatically after downloading finishes."
+                : "\(count) 个文件等待 OneDrive 下载；其他文件已处理，下载完成后会自动继续同步到本地。"
+        }
+        return nil
     }
 
     var syncStatusSymbol: String {
         if statusKey == "error" { return "xmark.octagon.fill" }
         if conflictCount > 0 || menuBarState == .attention { return "exclamationmark.triangle.fill" }
         if !hasEnabledPairs { return "folder.badge.plus" }
-        if hasPendingDownloads { return "arrow.down.circle" }
+        if hasPendingDownloads { return "hourglass" }
         return "checkmark.circle.fill"
     }
 
@@ -115,7 +124,7 @@ extension SyncModel {
         if conflictCount > 0 { return String(format: t("conflictCountShort"), conflictCount) }
         if !hasEnabledPairs { return t("menubarNoPairs") }
         if menuBarState == .attention { return t("menubarStateAttention") }
-        if hasPendingDownloads { return config.language == "en" ? "Downloads pending" : "有文件待下载" }
+        if hasPendingDownloads { return config.language == "en" ? "Waiting for OneDrive download" : "等待 OneDrive 下载" }
         if savedConfig.pairs.contains(where: { $0.enabled && lastRecord(for: $0)?.stopped == true }) {
             return config.language == "en" ? "Sync stopped" : "同步已停止"
         }
@@ -145,7 +154,7 @@ extension SyncModel {
             return (String(format: t("pairConflictsShort"), count), .orange)
         }
         if let record = lastRecord(for: pair) {
-            if record.awaitingDownloadOnly { return (config.language == "en" ? "Pending download" : "待下载", .secondary) }
+            if record.awaitingDownloadOnly { return (config.language == "en" ? "Waiting for OneDrive" : "等待 OneDrive 下载", .secondary) }
             if record.incompleteOrFailed { return (t("pairLastFailed"), .red) }
             if record.needsAttention { return (t("pairNeedsAttention"), .orange) }
             if record.stopped { return (config.language == "en" ? "Stopped" : "已停止", .secondary) }
@@ -157,6 +166,11 @@ extension SyncModel {
         guard menuBarState == .attention else { return nil }
         if statusKey == "error" { return statusDetail ?? t("error") }
         if let historyError { return historyError }
+        if hasBackgroundDownloadIssues {
+            return config.language == "en"
+                ? "Some OneDrive downloads could not finish. Sync again to retry; completed files are kept."
+                : "部分 OneDrive 下载暂未成功；再次同步可重试，已完成的文件会保留。"
+        }
         if conflictCount > 0 { return String(format: t("conflictCountShort"), conflictCount) }
         let affected = savedConfig.pairs.filter { $0.enabled && lastRecord(for: $0)?.needsAttention == true }
         guard !affected.isEmpty else { return nil }
@@ -188,9 +202,12 @@ extension SyncModel {
 
     var resultBanner: String? {
         guard let counts = lastRunCounts, statusKey == "doneAll" || statusKey == "donePair" else { return nil }
-        let parts = [("uploaded", "countUploaded"), ("downloaded", "countDownloaded"),
+        var parts = [("uploaded", "countUploaded"), ("downloaded", "countDownloaded"),
                      ("deleted", "countDeleted"), ("kept_both", "countKeptBoth"), ("failed", "countFailed")]
             .compactMap { key, text in counts[key, default: 0] > 0 ? String(format: t(text), counts[key]!) : nil }
+        if counts["pending_download", default: 0] > 0 {
+            parts.append(config.language == "en" ? "\(counts["pending_download"]!) waiting for OneDrive" : "\(counts["pending_download"]!) 个文件等待 OneDrive 下载")
+        }
         if parts.isEmpty { return t("resultNoChanges") }
         return String(format: t("resultBanner"), parts.joined(separator: usesEnglish(config.language) ? ", " : "，"))
     }
@@ -680,6 +697,11 @@ struct MenuBarPanel: View {
     }
 
     @ViewBuilder private var notice: some View {
+        if model.hasBackgroundDownloads && !model.isSyncActive {
+            Button { model.stopBackgroundDownloads() } label: {
+                Label(model.config.language == "en" ? "Stop download requests" : "停止下载请求", systemImage: "stop.circle")
+            }.buttonStyle(.link).font(.caption)
+        }
         if model.conflictCount > 0 {
             Button { showWindow("overview") } label: {
                 Label(t("reviewConflicts"), systemImage: "exclamationmark.triangle")

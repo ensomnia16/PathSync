@@ -4,12 +4,13 @@ import SwiftUI
 /// Progress is stage-specific. Scanning and Graph pagination have no known denominator.
 struct SyncPairProgress: Codable, Equatable, Identifiable {
     enum Stage: String, Codable { case waiting, scanning, cloudIndex, files, finalizing }
-    enum State: String, Codable { case active, completed, incomplete, stopped }
+    enum State: String, Codable { case active, completed, pendingDownload, incomplete, stopped }
     let id: UUID
     var stage: Stage = .waiting
     var state: State = .active
     var processed = 0
     var total: Int?
+    var pendingDownloads: Int? = nil
     var downloadsRead = 0
     var downloadsTotal: Int?
     var scannedFolders = 0
@@ -42,6 +43,9 @@ struct SyncPairProgress: Codable, Equatable, Identifiable {
         case "WAIT":
             guard fields.count >= 4, let seconds = Int(fields.last!), seconds >= 0 else { return false }
             currentFile = fields.dropFirst(2).dropLast().joined(separator: "\t"); waitSeconds = seconds
+        case "DOWNLOAD_PENDING":
+            guard fields.count >= 3 else { return false }
+            pendingDownloads = (pendingDownloads ?? 0) + 1
         case "FINALIZE": stage = .finalizing; currentFile = nil; waitSeconds = nil
         default: return false
         }
@@ -52,6 +56,7 @@ struct SyncPairProgress: Codable, Equatable, Identifiable {
         let en = language == "en"
         switch state {
         case .completed: return en ? "Completed" : "已完成"
+        case .pendingDownload: return en ? "Waiting for OneDrive download" : "等待 OneDrive 下载"
         case .incomplete: return en ? "Incomplete — view details" : "未完成，请查看详情"
         case .stopped: return en ? "Stopped" : "已停止"
         case .active: break
@@ -180,5 +185,24 @@ struct SyncRunProgressView: View {
                 ProgressView().progressViewStyle(.linear)
             }
         }
+    }
+}
+
+/// The queue prepares OneDrive's cache; these counts are not sync completion.
+struct BackgroundDownloadSnapshot: Decodable, Equatable {
+    var queued = 0
+    var downloading = 0
+    var resuming: Int? = nil
+    var failed = 0
+    var errors: [String] = []
+
+    static func read(at path: String) -> Self {
+        let url = URL(fileURLWithPath: path)
+        guard let info = try? FileManager.default.attributesOfItem(atPath: path),
+              info[.type] as? FileAttributeType == .typeRegular,
+              let size = info[.size] as? NSNumber, size.intValue < 65536,
+              let data = try? Data(contentsOf: url), data.count < 65536,
+              let result = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        return result
     }
 }

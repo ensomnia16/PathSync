@@ -145,6 +145,7 @@ private let translations: [String: (zh: String, en: String)] = [
     "menubarQuit": ("退出路径同步", "Quit PathSync"),
     "menubarStateDisabled": ("同步已关闭", "Sync is off"),
     "menubarStateSyncing": ("正在同步", "Syncing"),
+    "menubarStateWaiting": ("等待 OneDrive 下载", "Waiting for OneDrive download"),
     "menubarStateAttention": ("同步有问题，待处理", "Sync needs attention"),
     "menubarStateEnabled": ("同步已开启", "Sync is on"),
     "menubarSaveHint": ("先在主窗口保存更改", "Save changes in the main window first"),

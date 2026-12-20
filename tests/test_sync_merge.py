@@ -688,6 +688,94 @@ class MergeTests(unittest.TestCase):
                        'online': True}, plan['items'])
         self.assertEqual(plan['counts']['online_only'], 2)
 
+    def test_deferred_sync_requests_background_download_only_for_needed_file(self):
+        import cloud_downloads
+        (self.cloud / 'a-video.mov').write_text('online')
+        with mock.patch.object(cloud_downloads, 'enqueue') as enqueue:
+            code, output, _ = self.run_in_process('--download-online-content', '--defer-online-downloads',
+                '--download-config', '/fixture/config.json', '--download-pair', 'fixture-pair', online=['a-video.mov'])
+        self.assertEqual(code, 0, output)
+        enqueue.assert_called_once()
+        self.assertEqual(enqueue.call_args.args[1], 'fixture-pair')
+        self.assertEqual(enqueue.call_args.args[-1], 'a-video.mov')
+        self.assertEqual(enqueue.call_args.kwargs['direction'], 'merge')
+        with mock.patch.object(cloud_downloads, 'enqueue', side_effect=AssertionError('preview download')):
+            code, _, _ = self.run_in_process('--dry-run', '--download-online-content', '--defer-online-downloads',
+                '--download-config', '/fixture/config.json', '--download-pair', 'fixture-pair', online=['a-video.mov'])
+        self.assertEqual(code, 0)
+        with mock.patch.object(cloud_downloads, 'enqueue', side_effect=AssertionError('excluded download')):
+            code, _, _ = self.run_in_process('--download-online-content', '--defer-online-downloads',
+                '--exclude', 'a-video.mov', '--download-config', '/fixture/config.json',
+                '--download-pair', 'fixture-pair', online=['a-video.mov'])
+        self.assertEqual(code, 0)
+
+    def test_deferred_download_is_notice_and_other_files_finish(self):
+        (self.cloud / 'a-video.mov').write_text('online')
+        (self.cloud / 'z-ready.txt').write_text('ready content')
+        code, output, hydrated = self.run_in_process(
+            '--download-online-content', '--defer-online-downloads', online=['a-video.mov'])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(hydrated, [], 'deferred sync does not block on a hydration reader')
+        self.assertIn('pending_download=1', output)
+        self.assertIn('failed=0', output)
+        self.assertNotIn('FAILED\t', output)
+        self.assertIn('WAITING_DOWNLOAD\ta-video.mov', output)
+        self.assertLess(output.index('PROGRESS\tFILE\tz-ready.txt'), output.index('WAITING_DOWNLOAD'))
+        self.assertEqual((self.local / 'z-ready.txt').read_text(), 'ready content')
+        self.assertFalse((self.local / 'a-video.mov').exists())
+        self.assertNotIn('a-video.mov', json.loads(self.state.read_text())['files'])
+        # A later run picks up the completed OneDrive download normally.
+        code, output, _ = self.run_in_process('--download-online-content', '--defer-online-downloads')
+        self.assertEqual(code, 0, output)
+        self.assertIn('pending_download=0', output)
+        self.assertEqual((self.local / 'a-video.mov').read_text(), 'online')
+
+    def test_deferred_download_preserves_anchor_and_retries_after_other_files(self):
+        (self.local / 'a-video.mov').write_text('old')
+        self.assertEqual(self.run_merge().returncode, 0)
+        before = json.loads(self.state.read_text())['files']['a-video.mov']
+        (self.cloud / 'a-video.mov').write_text('cloud edit')
+        (self.local / 'z-ready.txt').write_text('ready')
+        code, output, _ = self.run_in_process(
+            '--download-online-content', '--defer-online-downloads', online=['a-video.mov'])
+        self.assertEqual(code, 0, output)
+        self.assertEqual((self.local / 'a-video.mov').read_text(), 'old')
+        self.assertEqual(json.loads(self.state.read_text())['files']['a-video.mov'], before)
+        self.assertEqual((self.cloud / 'z-ready.txt').read_text(), 'ready')
+
+        # Simulate OneDrive completing a download while another file is read.
+        (self.local / 'z-ready.txt').write_text('ready again')
+        pending = [True]
+        digest = sync_merge.digest
+        def read(path):
+            if Path(path).name == 'z-ready.txt':
+                pending[0] = False
+            return digest(path)
+        argv = ['sync_merge.py', str(self.local), str(self.cloud), str(self.state),
+                '--download-online-content', '--defer-online-downloads']
+        with mock.patch.object(sync_merge, 'is_dataless', side_effect=lambda p: Path(p).name == 'a-video.mov' and pending[0]), \
+                mock.patch.object(sync_merge, 'digest', side_effect=read), \
+                mock.patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sync_merge.main(), 0)
+        self.assertEqual((self.local / 'a-video.mov').read_text(), 'cloud edit')
+
+    def test_deferred_download_does_not_hide_real_read_errors(self):
+        (self.cloud / 'a-video.mov').write_text('online')
+        (self.local / 'z-broken.txt').write_text('local')
+        digest = sync_merge.digest
+        def read(path):
+            if Path(path).name == 'z-broken.txt':
+                raise PermissionError('read denied')
+            return digest(path)
+        with mock.patch.object(sync_merge, 'digest', side_effect=read):
+            code, output, _ = self.run_in_process(
+                '--download-online-content', '--defer-online-downloads', online=['a-video.mov'])
+        self.assertEqual(code, 2, output)
+        self.assertIn('FAILED\tz-broken.txt', output)
+        self.assertIn('pending_download=1', output)
+        self.assertIn('failed=1', output)
+        self.assertFalse((self.cloud / 'z-broken.txt').exists())
+
     def test_sync_downloads_needed_online_only_files_first(self):
         (self.local / 'paper.tex').write_text('anchor')
         (self.local / 'untouched.tex').write_text('same')
@@ -702,8 +790,10 @@ class MergeTests(unittest.TestCase):
         self.assertLess(output.index('PROGRESS\tPREFETCH\t0\t1'), output.index('PROGRESS\tFILE\tpaper.tex'))
         self.assertEqual((self.local / 'paper.tex').read_text(), 'cloud edit')
 
-    def graph_run(self, items, *extra, online=()):
+    def graph_run(self, items, *extra, online=(), current=None):
         def fetch(url):
+            if current is not None and '/items/a.txt?' in url:
+                return current
             if '/root:/' in url:
                 return {'id': 'root', 'name': 'cloud', 'folder': {}}
             return {'value': items, '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/drives/d/items/root/delta?cursor=test'}
@@ -746,6 +836,31 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual(hydrated, [])
         self.assertEqual(list(self.local.iterdir()), [])
+
+    def test_graph_time_drift_requires_three_equal_hashes_and_same_version(self):
+        left, right = self.local/'a.txt', self.cloud/'a.txt'
+        left.write_bytes(b'same')
+        right.write_bytes(b'same')
+        item = dict(self.graph_file('a.txt'), eTag='v1')
+        os.utime(right, (100, 100))
+        sha = hashlib.sha256(b'same').hexdigest()
+        current = dict(item, file={'hashes': {'sha256Hash': sha.upper()}})
+        for remote, online in [(dict(current, eTag='v2'), ()), (item, ()),
+                               (current, ('a.txt',)), (dict(current, file={'hashes': {'sha256Hash': '0'*64}}), ())]:
+            code, output, hydrated = self.graph_run([item], current=remote, online=online)
+            self.assertEqual(code, 2, output)
+            self.assertFalse(hydrated)
+        right.write_bytes(b'diff')
+        os.utime(right, (100, 100))
+        self.assertEqual(self.graph_run([item], current=current)[0], 2)
+        self.assertEqual(right.read_bytes(), b'diff')
+        right.write_bytes(b'same')
+        os.utime(right, (100, 100))
+        code, output, _ = self.graph_run([item], current=current)
+        self.assertEqual(code, 0, output)
+        self.assertIn('unchanged=1', output)
+        self.assertEqual(right.stat().st_mtime, 100)
+        self.assertEqual(json.loads(self.state.read_text())['files']['a.txt']['anchorHash'], sha)
 
     def test_graph_remote_mirror_lag_preserves_path_but_allows_independent_upload(self):
         (self.cloud/'remote.txt').write_text('remote'); item = self.graph_file('remote.txt')

@@ -131,6 +131,15 @@ class AgentCLITests(unittest.TestCase):
             self.run_cli('preview','--pair','研究')
             self.assertEqual(invoke.call_args.args[0],['--dry-run','--pair',self.identity])
 
+    def test_pending_downloads_are_successful_but_not_complete(self):
+        fake = subprocess.CompletedProcess([], 0, 'uploaded=0 failed=0 pending_download=3\n', '')
+        with mock.patch.object(cli, 'invoke', return_value=fake):
+            code, result = self.run_cli('sync', '--pair', '研究')
+        self.assertEqual(code, 0)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['state'], 'pending_download')
+        self.assertEqual(result['pendingDownloads'], 3)
+
     def test_stopped_native_run_keeps_130_and_a_neutral_state(self):
         with mock.patch.object(cli,'invoke',return_value=subprocess.CompletedProcess([],130,'','stopped')):
             code,result=self.run_cli('sync','--pair','研究')

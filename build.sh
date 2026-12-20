@@ -29,6 +29,7 @@ if [[ "${PATHSYNC_UI_PREVIEW:-0}" == 1 ]]; then
 fi
 cp "$source_dir/sync_tree.py" "$app/Contents/Resources/sync_tree.py"
 cp "$source_dir/sync_merge.py" "$app/Contents/Resources/sync_merge.py"
+cp "$source_dir/cloud_downloads.py" "$app/Contents/Resources/cloud_downloads.py"
 cp "$source_dir/authbroker/THIRD_PARTY_NOTICES.txt" "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 cp "$source_dir/authbroker/RCLONE-LICENSE" "$app/Contents/Resources/RCLONE-LICENSE"
 cp "$source_dir/graph_index.py" "$app/Contents/Resources/graph_index.py"

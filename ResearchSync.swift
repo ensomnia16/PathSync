@@ -581,7 +581,8 @@ func syncStatusJSON(_ config: SyncConfig) -> String {
         var entry: [String: Any] = [
             "id": pair.id.uuidString, "name": pair.name, "enabled": pair.enabled,
             "direction": pair.scheduledDirection, "lastResult": result,
-            "pendingConflicts": (try? pendingConflicts(for: pair).count) ?? 0
+            "pendingConflicts": (try? pendingConflicts(for: pair).count) ?? 0,
+            "pendingDownloads": record?.counts["pending_download", default: 0] ?? 0
         ]
         if let record { entry["lastSync"] = formatter.string(from: record.finishedAt ?? record.startedAt) }
         return entry
@@ -628,7 +629,10 @@ struct SyncRunControl: Codable, Equatable {
     }
 
     var stopRequested: Bool {
-        Self.active(at: Self.stopPath)?.runID == runID
+        let args = CommandLine.arguments
+        if let index = args.firstIndex(of: "--download-resume-token"), args.indices.contains(index + 1),
+           !fm.fileExists(atPath: args[index + 1]) { return true }
+        return Self.active(at: Self.stopPath)?.runID == runID
     }
 
     func requestStop() throws {
@@ -712,9 +716,21 @@ private func syncOne(_ pair: SyncPair, direction: SyncDirection, excludeLatex: B
         arguments += ["--graph-auth-helper", authHelper.path, "--onedrive-root", oneDriveRoot]
     }
     if dryRun { arguments.append("--dry-run") }
-    else { arguments.append("--download-online-content") }
+    else {
+        arguments += ["--download-online-content", "--defer-online-downloads"]
+        if !pathSyncUIPreview {
+            let configIndex = CommandLine.arguments.firstIndex(of: "--config")
+            let downloadConfig = configIndex.flatMap { $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil }
+                ?? defaultConfigPath
+            arguments += ["--download-config", downloadConfig, "--download-pair", pair.id.uuidString]
+        }
+    }
     if dryRun && plan { arguments.append("--plan-json") }
     if let control { arguments += ["--run-id", control.runID, "--stop-file", SyncRunControl.stopPath] }
+    if let index = CommandLine.arguments.firstIndex(of: "--download-resume-token"),
+       CommandLine.arguments.indices.contains(index + 1) {
+        arguments += ["--resume-token", CommandLine.arguments[index + 1]]
+    }
     arguments += backupArguments
     process.arguments = arguments
     let output = Pipe()
@@ -943,6 +959,31 @@ func selectedPairs(_ config: SyncConfig, pairID: UUID?) -> [SyncPair] {
     config.pairs.filter { pairID == nil ? $0.enabled : $0.id == pairID }
 }
 
+/// Checked under the global sync lock, so a cancelled continuation cannot start
+/// later merely because another sync held the lock when the user clicked Stop.
+func validateDownloadResume(_ config: SyncConfig, pairID: UUID?, direction: SyncDirection?) throws {
+    let args = CommandLine.arguments
+    guard let index = args.firstIndex(of: "--download-resume-token") else { return }
+    guard args.indices.contains(index + 1) else { throw syncStoppedError() }
+    let token = URL(fileURLWithPath: args[index + 1]).standardizedFileURL
+    let folder = URL(fileURLWithPath: supportDirectory + "/download-queue").standardizedFileURL
+    guard token.deletingLastPathComponent() == folder,
+          token.lastPathComponent.hasPrefix("resume-"),
+          let info = try? fm.attributesOfItem(atPath: token.path),
+          info[.type] as? FileAttributeType == .typeRegular,
+          (info[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+          let size = info[.size] as? NSNumber, size.intValue < 4096,
+          let data = fm.contents(atPath: token.path), data.count < 4096,
+          let value = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+          let pairID, let pair = config.pairs.first(where: { $0.id == pairID }), pair.enabled,
+          value["pair"]?.lowercased() == pairID.uuidString.lowercased(),
+          let roots = try? validatedPaths(pair),
+          value["localRoot"] == roots.0, value["cloudRoot"] == roots.1,
+          value["direction"] == direction?.rawValue,
+          let configIndex = args.firstIndex(of: "--config"), args.indices.contains(configIndex + 1),
+          value["config"] == args[configIndex + 1] else { throw syncStoppedError() }
+}
+
 private func runPairs(_ config: SyncConfig, pairID: UUID?, direction: SyncDirection?,
                       dryRun: Bool, plan: Bool,
                       confirmed: SyncConfig? = nil, cacheAt: String? = nil,
@@ -953,6 +994,7 @@ private func runPairs(_ config: SyncConfig, pairID: UUID?, direction: SyncDirect
     }
     for pair in selectedPairs(config, pairID: pairID) { _ = try validatedCloudOnlyPaths(pair.cloudOnlyPaths) }
     return try withSyncLock {
+        try validateDownloadResume(config, pairID: pairID, direction: direction)
         let control = try SyncRunControl.begin()
         defer { control.finish() }
         try validatedPairSet(config.pairs, including: pairID)
@@ -995,7 +1037,9 @@ private func runPairs(_ config: SyncConfig, pairID: UUID?, direction: SyncDirect
                                 progress: progress)
                 }
                 switch result {
-                case .success: progressStore.complete(pair.id, state: .completed)
+                case .success(let output):
+                    progressStore.complete(pair.id, state: summedCounts(output)["pending_download", default: 0] > 0
+                        ? .pendingDownload : .completed)
                 case .failure(let error): progressStore.complete(pair.id, state: (error as NSError).code == 130 ? .stopped : .incomplete)
                 }
                 if case .failure(let error) = result {
@@ -1176,6 +1220,7 @@ final class SyncModel: ObservableObject {
     @Published var syncProgress: SyncProgressSnapshot?
     /// Summed counts of the last finished sync, for the result banner.
     @Published var lastRunCounts: [String: Int]?
+    @Published var downloadQueue = BackgroundDownloadSnapshot()
     @Published var localBackupSize: Int64?
     @Published var backupMoveBusy = false
     @Published var backupMoveMessage: String?
@@ -1242,8 +1287,23 @@ final class SyncModel: ObservableObject {
     }
 
     var isSyncActive: Bool { busy || observedSyncRunning }
+    var hasBackgroundDownloads: Bool { downloadQueue.queued + downloadQueue.downloading + (downloadQueue.resuming ?? 0) > 0 }
+    var hasBackgroundDownloadIssues: Bool { hasPendingDownloads && downloadQueue.failed > 0 }
+
+    func stopBackgroundDownloads() {
+        guard let resource = Bundle.main.resourceURL else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [resource.appendingPathComponent("cloud_downloads.py").path,
+                             "--stop", supportDirectory + "/download-queue"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { statusDetail = error.localizedDescription }
+    }
+
 
     func stopSync() {
+        if hasBackgroundDownloads { stopBackgroundDownloads() }
         guard isSyncActive, !stoppingSync, let control = SyncRunControl.active() else { return }
         do {
             try control.requestStop()
@@ -1256,24 +1316,30 @@ final class SyncModel: ObservableObject {
         .resolve(scheduleEnabled: savedConfig.enabled,
                  hasEnabledPairs: savedConfig.pairs.contains { $0.enabled },
                  uiBusy: busy, workerRunning: observedSyncRunning,
-                 hasIssues: statusKey == "error" || historyError != nil || conflictCount > 0
+                 hasIssues: statusKey == "error" || historyError != nil || conflictCount > 0 || hasBackgroundDownloadIssues
                     || savedConfig.pairs.filter { $0.enabled }.contains { pair in
                         lastRecord(for: pair)?.needsAttention == true
-                    })
+                    }, hasPendingDownloads: hasPendingDownloads)
     }
 
     func refreshSyncActivity() {
+        let downloads = BackgroundDownloadSnapshot.read(at: supportDirectory + "/download-queue/summary.json")
+        if downloadQueue != downloads { downloadQueue = downloads }
         let control = SyncRunControl.active()
         let snapshot = control.flatMap { SyncProgressSnapshot.read(runID: $0.runID, at: syncProgressPath) }
         if syncProgress != snapshot { syncProgress = snapshot }
-        canStopSync = isSyncActive && control != nil
-        stoppingSync = control?.stopRequested == true
+        let canStop = isSyncActive && control != nil
+        let stopping = control?.stopRequested == true
+        if canStopSync != canStop { canStopSync = canStop }
+        if stoppingSync != stopping { stoppingSync = stopping }
         // These in-process jobs also use the lock, but are not an external
         // scheduled sync. Avoid probing while they hold it.
         guard !busy, !refreshingOneDriveRules, !backupMoveBusy else { return }
         let running = syncIsRunning()
         guard observedSyncRunning != running else { return }
         observedSyncRunning = running
+        // A newer external run supersedes the GUI's previous result banner.
+        lastRunCounts = nil
         if !running { stoppingSync = false; canStopSync = false; syncProgress = nil; refreshState() }
     }
 
@@ -2155,6 +2221,7 @@ struct ResearchSyncApp: App {
                 exit(0)
             } catch {
                 let stopped = (error as NSError).code == 130
+                if args.contains("--download-resume-token"), (error as NSError).code == 6 { exit(75) }
                 if !stopped, !args.contains("--dry-run"), let config = try? loadConfig(configPath) {
                     postSyncNotification(config: config, output: "", failed: true)
                 }

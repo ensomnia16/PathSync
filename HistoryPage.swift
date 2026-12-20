@@ -84,6 +84,67 @@ struct LatexDiffSheet: View {
     }
 }
 
+// DisclosureGroup builds its content eagerly. Keep expensive detail views out
+// of the tree until expanded, and bound the number of per-file controls.
+private struct HistoryDisclosure<Content: View, Label: View>: View {
+    let eventCount: Int
+    let language: String
+    @ViewBuilder let content: (Int) -> Content
+    @ViewBuilder let label: () -> Label
+    @State private var expanded = false
+    @State private var eventLimit = 50
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            if expanded {
+                content(eventLimit)
+                if eventLimit < eventCount {
+                    Button(usesEnglish(language)
+                        ? "Show next \(min(50, eventCount - eventLimit)) (\(eventLimit)/\(eventCount))"
+                        : "再显示 \(min(50, eventCount - eventLimit)) 条（\(eventLimit)/\(eventCount)）") {
+                        eventLimit += 50
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.leading, 28)
+                }
+            }
+        } label: { label() }
+    }
+}
+
+// Files in OneDrive may require provider IPC even for metadata. Neither these
+// probes nor log summarization belongs in a SwiftUI body on the main thread.
+private struct HistoryLoadedView<Value, Content: View>: View {
+    let key: String
+    let load: () -> Value
+    @ViewBuilder let content: (Value) -> Content
+    @State private var value: Value?
+
+    var body: some View {
+        Group {
+            if let value { content(value) }
+            else { ProgressView().controlSize(.small) }
+        }
+        .task(id: key) {
+            value = nil
+            let loaded = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: load())
+                }
+            }
+            guard !Task.isCancelled else { return }
+            value = loaded
+        }
+    }
+}
+
+private struct HistoryFileLocations {
+    let local: URL?
+    let cloud: URL?
+    let copy: URL?
+    let backup: URL?
+}
+
 struct HistoryPage: View {
     let records: [SyncHistoryRecord]
     let pairs: [SyncPair]
@@ -191,40 +252,62 @@ struct HistoryPage: View {
 
     @ViewBuilder
     private func fileActions(_ pair: SyncPair, event: SyncHistoryEvent) -> some View {
-        let local = existingHistoryFile(pair, event.path, cloud: false)
-        let cloud = existingHistoryFile(pair, event.path, cloud: true)
-        let copy = event.copyPath.flatMap { existingHistoryFile(pair, $0, cloud: false)
-            ?? existingHistoryFile(pair, $0, cloud: true) }
-        let backup = eventBackup(pair, event)
-        if local != nil || cloud != nil || copy != nil || backup != nil {
-            HStack(spacing: 8) {
-                Menu(t("historyFileActions")) {
-                    if let local {
-                        Button(t("historyOpenLocal")) { NSWorkspace.shared.open(local) }
-                        Button(t("historyRevealLocal")) { reveal(local) }
+        HistoryLoadedView(key: pair.id.uuidString + event.path + (event.backupID ?? ""), load: {
+            HistoryFileLocations(
+                local: existingHistoryFile(pair, event.path, cloud: false),
+                cloud: existingHistoryFile(pair, event.path, cloud: true),
+                copy: event.copyPath.flatMap { existingHistoryFile(pair, $0, cloud: false)
+                    ?? existingHistoryFile(pair, $0, cloud: true) },
+                backup: eventBackup(pair, event))
+        }) { locations in
+            let local = locations.local
+            let cloud = locations.cloud
+            let copy = locations.copy
+            let backup = locations.backup
+            if local != nil || cloud != nil || copy != nil || backup != nil {
+                HStack(spacing: 8) {
+                    Menu(t("historyFileActions")) {
+                        if let local {
+                            Button(t("historyOpenLocal")) { NSWorkspace.shared.open(local) }
+                            Button(t("historyRevealLocal")) { reveal(local) }
+                        }
+                        if let cloud {
+                            Button(t("historyOpenCloud")) { NSWorkspace.shared.open(cloud) }
+                            Button(t("historyRevealCloud")) { reveal(cloud) }
+                        }
+                        if let copy {
+                            Button(t("historyOpenCopy")) { NSWorkspace.shared.open(copy) }
+                            Button(t("historyRevealCopy")) { reveal(copy) }
+                        }
+                        if let backup {
+                            Button(t("historyOpenBackup")) { openBackup(backup, originalName: event.path) }
+                            Button(t("historyRevealBackup")) { reveal(backup) }
+                        }
                     }
-                    if let cloud {
-                        Button(t("historyOpenCloud")) { NSWorkspace.shared.open(cloud) }
-                        Button(t("historyRevealCloud")) { reveal(cloud) }
-                    }
-                    if let copy {
-                        Button(t("historyOpenCopy")) { NSWorkspace.shared.open(copy) }
-                        Button(t("historyRevealCopy")) { reveal(copy) }
-                    }
-                    if let backup {
-                        Button(t("historyOpenBackup")) { openBackup(backup, originalName: event.path) }
-                        Button(t("historyRevealBackup")) { reveal(backup) }
+                    if ["tex", "bib", "sty", "cls"].contains(URL(fileURLWithPath: event.path).pathExtension.lowercased()),
+                       backup != nil ? (event.side == "cloud" ? cloud != nil : local != nil)
+                        : (local != nil && (copy != nil || cloud != nil)) {
+                        Button(t("historyDiff")) { showLatexDiff(pair: pair, event: event) }
+                            .disabled(filters.diffLoading)
                     }
                 }
-                if ["tex", "bib", "sty", "cls"].contains(URL(fileURLWithPath: event.path).pathExtension.lowercased()),
-                   backup != nil ? (event.side == "cloud" ? cloud != nil : local != nil)
-                    : (local != nil && (copy != nil || cloud != nil)) {
-                    Button(t("historyDiff")) { showLatexDiff(pair: pair, event: event) }
-                        .disabled(filters.diffLoading)
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+            }
+
+            if event.kind == "BACKUP", let id = event.backupID {
+                HStack(spacing: 10) {
+                    Text(t(event.side == "cloud" ? "backupSideCloud" : "backupSideLocal"))
+                        .font(.caption).foregroundStyle(.secondary)
+                    if backup != nil {
+                        Button(t("restoreBackup")) { restore(pair, id) }
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .disabled(!canRestore)
+                    } else {
+                        Text(t("backupExpired")).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
         }
     }
 
@@ -238,7 +321,7 @@ struct HistoryPage: View {
     }
 
     private func resultText(_ record: SyncHistoryRecord) -> String {
-        if record.awaitingDownloadOnly { return usesEnglish(language) ? "Pending download" : "待下载" }
+        if record.awaitingDownloadOnly { return usesEnglish(language) ? "Waiting for OneDrive" : "等待 OneDrive 下载" }
         if record.finishedAt == nil { return t("historyInterrupted") }
         if record.hasFailures { return t("historyFailed") }
         if record.stopped { return usesEnglish(language) ? "Stopped" : "已停止" }
@@ -251,7 +334,7 @@ struct HistoryPage: View {
     }
 
     private func resultIcon(_ record: SyncHistoryRecord) -> String {
-        if record.awaitingDownloadOnly { return "arrow.down.circle" }
+        if record.awaitingDownloadOnly { return "hourglass" }
         if record.finishedAt == nil { return "minus.circle" }
         if record.hasFailures { return "xmark.octagon.fill" }
         if record.stopped { return "stop.circle" }
@@ -286,7 +369,10 @@ struct HistoryPage: View {
             ("historyConflicts", record.counts["conflicts", default: 0]),
             ("historyFailures", record.counts["failed", default: 0])
         ]
-        let parts = values.filter { $0.1 > 0 }.map { "\(t($0.0)) \($0.1)" }
+        var parts = values.filter { $0.1 > 0 }.map { "\(t($0.0)) \($0.1)" }
+        if let pending = record.counts["pending_download"], pending > 0 {
+            parts.append((usesEnglish(language) ? "Waiting for OneDrive " : "等待 OneDrive 下载 ") + String(pending))
+        }
         if !parts.isEmpty { return parts.joined(separator: " · ") }
         if record.events.contains(where: { $0.kind == "REVIEW_NEWEST" }) { return t("newestResolved") }
         if record.events.contains(where: { $0.kind == "RESTORED" }) { return t("backupRestored") }
@@ -300,6 +386,7 @@ struct HistoryPage: View {
 
     private func eventText(_ event: SyncHistoryEvent) -> String {
         switch event.kind {
+        case "WAITING_DOWNLOAD": return usesEnglish(language) ? "Waiting for OneDrive" : "等待 OneDrive 下载"
         case "SKIPPED": return t("historySkipped")
         case "KEPT_BOTH": return t("historyKeptBoth")
         case "WOULD_KEEP_BOTH": return t("historyWouldKeepBoth")
@@ -318,12 +405,14 @@ struct HistoryPage: View {
     }
 
     private func recordRow(_ record: SyncHistoryRecord) -> some View {
-        DisclosureGroup {
+        HistoryDisclosure(eventCount: record.events.count, language: language) { limit in
             VStack(alignment: .leading, spacing: 10) {
                 LabeledContent(t("historyDirection"), value: directionText(record.direction))
                 LabeledContent(t("historyResult"), value: summary(record))
                 if record.hasFailures {
-                    Text(syncIssueSummary(record.output, language: language))
+                    HistoryLoadedView(key: language + record.output, load: {
+                        syncIssueSummary(record.output, language: language)
+                    }) { summary in Text(summary) }
                         .font(.callout)
                         .textSelection(.enabled)
                         .padding(10)
@@ -332,7 +421,7 @@ struct HistoryPage: View {
                 }
                 if !record.events.isEmpty {
                     Divider()
-                    ForEach(record.events) { event in
+                    ForEach(record.events.prefix(limit)) { event in
                         VStack(alignment: .leading, spacing: 3) {
                             Text("\(eventText(event)) · \(event.path)")
                                 .font(.callout)
@@ -351,22 +440,6 @@ struct HistoryPage: View {
                             }
                             if let pair = pairForRecord(record) {
                                 fileActions(pair, event: event)
-                            }
-                            if event.kind == "BACKUP", let id = event.backupID,
-                               let pair = pairForRecord(record) {
-                                HStack(spacing: 10) {
-                                    Text(t(event.side == "cloud" ? "backupSideCloud" : "backupSideLocal"))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    if backupAvailable(pair, id: id, config: backupConfig) {
-                                        Button(t("restoreBackup")) { restore(pair, id) }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                            .disabled(!canRestore)
-                                    } else {
-                                        Text(t("backupExpired"))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
                             }
                         }
                     }

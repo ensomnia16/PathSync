@@ -69,7 +69,8 @@ func syncHadNewIssue(_ output: String, failed: Bool) -> Bool {
 
 func postSyncNotification(config: SyncConfig, output: String, failed: Bool) {
     let issue = syncHadNewIssue(output, failed: failed)
-    guard config.notificationMode == "all" || (config.notificationMode == "issues" && issue) else { return }
+    let pending = summedCounts(output)["pending_download", default: 0]
+    guard config.notificationMode == "all" || (config.notificationMode == "issues" && (issue || pending > 0)) else { return }
 
     let center = UNUserNotificationCenter.current()
     let completion = DispatchSemaphore(value: 0)
@@ -81,6 +82,12 @@ func postSyncNotification(config: SyncConfig, output: String, failed: Bool) {
         let content = UNMutableNotificationContent()
         content.title = uiText(issue ? "notificationIssueTitle" : "notificationDoneTitle", language: config.language)
         content.body = uiText(issue ? "notificationIssueBody" : "notificationDoneBody", language: config.language)
+        if pending > 0 && !issue {
+            content.title = config.language == "en" ? "Waiting for OneDrive download" : "等待 OneDrive 下载"
+            content.body = config.language == "en"
+                ? "Other files were processed. \(pending) files are pending; sync again after OneDrive finishes downloading."
+                : "其他文件已处理，\(pending) 个文件等待 OneDrive 下载；下载完成后再次同步即可补齐。"
+        }
         content.sound = .default
         center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { _ in
             completion.signal()
